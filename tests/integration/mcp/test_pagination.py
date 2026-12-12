@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Final, Literal
@@ -59,9 +59,14 @@ def config_file(directory: Path, upstream: str | Mapping[str, str], protocol: st
 
 
 def wait_for_startup_mapping_sessions(peer: McpPeer, worker_count: int) -> None:
-    events: list[dict[str, object]] = list(peer.drain())
-    while sum(event.get("method") == "DELETE" for event in events) < worker_count:
-        events.append(peer.calls.get(timeout=30))
+    def events() -> Iterator[dict[str, object]]:
+        yield from peer.drain()
+        while True:
+            yield peer.calls.get(timeout=30)
+
+    completed: Final = (event for event in events() if event.get("method") == "DELETE")
+    for _ in range(worker_count):
+        next(completed)
 
 
 REMOVE_DATABASE = ("DATABASE_URL", "DATABASE_URL_READ_REPLICA", "LITELLM_LICENSE", "LITELLM_LICENSE_PATH")
