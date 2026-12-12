@@ -2190,6 +2190,94 @@ def _client_allowlist_patches(
     return stack
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (_INITIALIZE, "instructions for anonymous"),
+        (_INITIALIZE.replace(b"antigravity-cli", b"x" * 4500), "instructions for anonymous"),
+        (b'{"jsonrpc":"2.0","method":"notifications/initialized"}', None),
+        (_TOOLS_LIST, None),
+        (b'{"jsonrpc":"2.0","id":1,"method":"ping"}', None),
+        (b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other-echo"}}', None),
+        (b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"data":"' + b"x" * 4500 + b'"}}', None),
+        (b" " * (4096 - _INITIALIZE.index(b"initialize") - 1) + _INITIALIZE, "instructions for anonymous"),
+        (b" " * 4200 + _INITIALIZE, "instructions for anonymous"),
+        (
+            b'{"jsonrpc":"2.0","id":1,"params":{"padding":"' + b"x" * 4200 + b'"},"method":"initialize"}',
+            "instructions for anonymous",
+        ),
+        (b'{"jsonrpc":"2.0","id":1,"params":{"padding":"' + b"x" * 4200 + b'"},"method":"tools/call"}', None),
+        (b" " * (4096 - _TOOLS_LIST.index(b"tools/list") - 1) + _TOOLS_LIST, None),
+        (b'{"jsonrpc":"2.0","id":1,"result":{"method":"initialize","padding":"' + b"x" * 4200 + b'"}}', None),
+    ],
+    ids=(
+        "handshake",
+        "large-handshake",
+        "ready",
+        "list",
+        "ping",
+        "call",
+        "large-call",
+        "cut-handshake",
+        "spaced-handshake",
+        "late-handshake",
+        "late-call",
+        "cut-list",
+        "large-response",
+    ),
+)
+async def test_only_handshakes_fetch_instructions_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, body: bytes, expected: str | None
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), upstream))
+    receive: Final = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": body[:4096], "more_body": True},
+            {"type": "http.request", "body": body[4096:], "more_body": False},
+        ]
+    )
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+    dispatched: Final[asyncio.Future[tuple[bytes, str | None]]] = asyncio.get_running_loop().create_future()
+
+    async def handle_request(_: Scope, downstream: Receive, __: Send) -> None:
+        dispatched.set_result(
+            (await _drain_body(downstream), gateway.server.create_initialization_options().instructions)
+        )
+
+    with (
+        _client_allowlist_patches({}, None),
+        patch.object(gateway.session_manager_stateless, "handle_request", handle_request),
+        patch.object(gateway.session_manager_stateful, "handle_request", handle_request),
+    ):
+        await gateway.handle_streamable_http_mcp(scope, receive, AsyncMock())
+
+    assert dispatched.result() == (body, expected)
+    assert upstream.requests == ([("initialize", None), ("notifications/initialized", None)] if expected else [])
+
+
+@pytest.mark.asyncio
+async def test_late_method_obeys_the_same_body_limit_as_the_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+
+    cap: Final = gateway._MCP_ROUTING_PEEK_MAX_BYTES
+    monkeypatch.setattr(gateway.session_manager_stateless, "max_request_body_size", cap)
+    receive: Final = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": b" " * cap, "more_body": True},
+            {"type": "http.request", "body": _INITIALIZE, "more_body": False},
+        ]
+    )
+    scope: Final[Scope] = {"type": "http", "method": "POST", "path": "/mcp", "headers": []}
+    with _client_allowlist_patches({}, None), pytest.raises(HTTPException) as exc:
+        await gateway.handle_streamable_http_mcp(scope, receive, AsyncMock())
+    assert exc.value.status_code == 413
+
+
 def _forbidden_body(denied: HTTPException) -> dict[str, str]:
     return _FORBIDDEN_BODY_ADAPTER.validate_python(denied.detail)
 

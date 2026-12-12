@@ -13,7 +13,7 @@ import os
 import re
 import time
 import types
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
@@ -1306,6 +1306,7 @@ if MCP_AVAILABLE:
         scoped_server_endpoint: bool = False,
         is_initialize: bool = False,
         allow_unusable_profiles: bool = False,
+        truncated_initialize: bool = False,
     ) -> AsyncIterator[None]:
         allowed: Final = (
             (
@@ -1329,7 +1330,8 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        if allowed:
+        needs_instructions: Final = is_initialize or truncated_initialize
+        if allowed and needs_instructions:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
@@ -1341,7 +1343,11 @@ if MCP_AVAILABLE:
                 ],
                 return_exceptions=True,
             )
-        merged: Final = operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
+        merged: Final = (
+            operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
+            if needs_instructions
+            else None
+        )
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
@@ -1720,7 +1726,7 @@ if MCP_AVAILABLE:
         *,
         full_body: bool = False,
         already_read: int = 0,
-    ) -> tuple[list[Message], bytes]:
+    ) -> tuple[deque[Message], bytes]:
         """
         Read just enough of the request body to decide whether this is a
         JSON-RPC ``initialize`` call. Returns the consumed ASGI messages so
@@ -1735,7 +1741,7 @@ if MCP_AVAILABLE:
         routing decision. Modern interaction preflight requests the full body,
         which the SDK's single-exchange transport also requires.
         """
-        consumed_messages: Final[list[Message]] = []
+        consumed_messages: Final[deque[Message]] = deque()
         body_chunks: Final[list[bytes]] = []
         peeked_bytes = already_read
 
@@ -1775,7 +1781,7 @@ if MCP_AVAILABLE:
 
         return consumed_messages, b"".join(body_chunks)
 
-    _PeekedRead = tuple[list[Message], bytes]
+    _PeekedRead = tuple[deque[Message], bytes]
 
     class _LazyPeekedBody:
         """Reads the POST body for routing and auth only when first asked, so an
@@ -1788,7 +1794,7 @@ if MCP_AVAILABLE:
         def __init__(self, receive: Receive) -> None:
             self._receive = receive
             self._read: asyncio.Future[_PeekedRead] | None = None
-            self._consumed_messages: list[Message] | None = None
+            self._consumed_messages: deque[Message] | None = None
             self._peeked_body: bytes = b""
 
         def _start_read(self) -> asyncio.Future[_PeekedRead]:
@@ -1810,9 +1816,21 @@ if MCP_AVAILABLE:
                 return b""
             return await self.body()
 
+        async def truncated_initialize(self, peek_method: str | None) -> bool:
+            """Only instruction discovery needs to look past the capped routing peek."""
+            body: Final = await self.body()
+            if len(body) < _MCP_ROUTING_PEEK_MAX_BYTES:
+                return False
+            if peek_method is not None:
+                return peek_method == "initialize"
+            prefix: Final = body.lstrip()
+            if prefix and not prefix.startswith(b"{"):
+                return False
+            return _jsonrpc_request_method(await self.full_body()) == "initialize"
+
         async def full_body(self) -> bytes:
             await self.body()
-            consumed: Final = self._consumed_messages or []
+            consumed: Final = self._consumed_messages or deque[Message]()
             consumed_body: Final = b"".join(message.get("body", b"") or b"" for message in consumed)
             if len(consumed_body) > session_manager_stateless.max_request_body_size:
                 raise HTTPException(status_code=413, detail="Request body too large")
@@ -1821,12 +1839,12 @@ if MCP_AVAILABLE:
             rest_messages, rest_body = await _read_request_body_for_routing(
                 self._receive, full_body=True, already_read=len(consumed_body)
             )
-            self._consumed_messages = [*consumed, *rest_messages]
+            consumed.extend(rest_messages)
             return consumed_body + rest_body
 
         async def receive(self) -> Message:
             if self._consumed_messages:
-                return self._consumed_messages.pop(0)
+                return self._consumed_messages.popleft()
             return await self._receive()
 
     async def _handle_stale_mcp_session(
@@ -2690,6 +2708,7 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
+            peek_method: Final = _jsonrpc_text_method(body.decode("utf-8", errors="replace"))
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1
@@ -2972,8 +2991,8 @@ if MCP_AVAILABLE:
                         _client_ip,
                         scoped_server_endpoint=scoped_server_endpoint,
                         is_initialize=is_initialize,
-                        allow_unusable_profiles=_jsonrpc_text_method(body.decode("utf-8", errors="replace"))
-                        in {"tools/call", "tools/list"},
+                        allow_unusable_profiles=peek_method in {"tools/call", "tools/list"},
+                        truncated_initialize=peek is not None and await peek.truncated_initialize(peek_method),
                     )
                 ):
                     if (

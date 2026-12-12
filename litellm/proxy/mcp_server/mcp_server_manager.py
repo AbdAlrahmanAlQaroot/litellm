@@ -2198,6 +2198,10 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
         raise rejection from None
 
 
+class _PendingInstructionProbe:
+    """A unique marker prevents invalidated probes from repopulating the cache."""
+
+
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = STDIO_ENV_TEMPLATE_PATTERN
 
@@ -2351,10 +2355,8 @@ class MCPServerManager:
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
-        # Per-server monotonic timestamp of last upstream prefetch attempt (success,
-        # empty result, or failure). Used to throttle re-probes for servers that do
-        # not return instructions, and to apply a short cooldown after failures.
-        self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        # A server has either an active probe or its monotonic completion time.
+        self._upstream_initialize_instructions_probed_at: dict[str, float | _PendingInstructionProbe] = {}
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2742,7 +2744,7 @@ class MCPServerManager:
           - auth preconditions match health_check_server's skip rules
             (per-user auth / missing static auth token / static headers that
             reference a per-user env var),
-          - a prior probe attempt for this server is within
+          - the server has a probe in flight or its last probe finished within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
@@ -2766,14 +2768,16 @@ class MCPServerManager:
         ):
             return
 
-        last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
-        if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
+        attempts: Final = self._upstream_initialize_instructions_probed_at
+        server_id: Final = server.server_id
+        last: Final = attempts.get(server_id)
+        if isinstance(last, _PendingInstructionProbe) or (
+            last is not None and time.monotonic() - last < MCP_HEALTH_CHECK_TIMEOUT
+        ):
             return
 
-        # Record the attempt up-front so that a failure / empty response does not
-        # cause every subsequent initialize request to re-open the upstream session.
-        self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
-
+        claim: Final = _PendingInstructionProbe()
+        attempts[server_id] = claim
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
                 server=server,
@@ -2792,13 +2796,22 @@ class MCPServerManager:
                 return "ok"
 
             await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-            self._remember_upstream_initialize_instructions(server, client)
+            if attempts.get(server_id) is claim:
+                self._remember_upstream_initialize_instructions(server, client)
+        except asyncio.CancelledError as exc:
+            if _listing_task_was_cancelled(exc):
+                if attempts.get(server_id) is claim:
+                    del attempts[server_id]
+                raise
         except Exception as e:
             verbose_logger.debug(
                 "Upstream initialize instructions prefetch failed for %s: %s",
                 server.name,
                 e,
             )
+        finally:
+            if attempts.get(server_id) is claim:
+                attempts[server_id] = time.monotonic()
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 

@@ -20354,6 +20354,83 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cleanup_timeout"])
+async def test_instruction_probe_full_cooldown_from_completion(monkeypatch, outcome: str) -> None:
+    from litellm.mcp_client.client import SESSION_CLEANUP_TIMEOUT_MESSAGE
+
+    manager = MCPServerManager()
+    server = _discovery_server()
+    now = 100.0
+    module = "litellm.proxy.mcp_server.mcp_server_manager"
+    monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
+
+    async def slow_probe(_callback):
+        nonlocal now
+        now += 12.0
+        if outcome == "timeout":
+            raise TimeoutError
+        if outcome == "failure":
+            raise RuntimeError("unavailable")
+        if outcome == "cleanup_timeout":
+            raise asyncio.CancelledError(SESSION_CLEANUP_TIMEOUT_MESSAGE)
+
+    create = AsyncMock(return_value=SimpleNamespace(run_with_session=slow_probe))
+    monkeypatch.setattr(manager, "create_mcp_client", create)
+    await manager.ensure_upstream_initialize_instructions_cached(server)
+    now = 121.99
+    await manager.ensure_upstream_initialize_instructions_cached(server)
+    assert create.await_count == 1
+    now = 122.0
+    await manager.ensure_upstream_initialize_instructions_cached(server)
+    assert create.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["waiting", "cancel", "invalidate", "reload"])
+async def test_instruction_probe_ownership(monkeypatch, event: str) -> None:
+    manager = MCPServerManager()
+    server = _discovery_server()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    now = 100.0
+    module = "litellm.proxy.mcp_server.mcp_server_manager"
+    monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
+
+    async def wait_for_first(_callback):
+        entered.set()
+        await release.wait()
+
+    old = SimpleNamespace(run_with_session=wait_for_first, _last_initialize_instructions="original")
+    new = SimpleNamespace(run_with_session=AsyncMock(return_value=None), _last_initialize_instructions="replacement")
+    create = AsyncMock(side_effect=[old, new])
+    monkeypatch.setattr(manager, "create_mcp_client", create)
+    probe = manager.ensure_upstream_initialize_instructions_cached
+    pending = asyncio.create_task(probe(server))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        if event == "cancel":
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+        elif event == "invalidate":
+            manager.invalidate_discovery_lists(server.server_id)
+        elif event == "reload":
+            manager.clear_initialize_instructions()
+        else:
+            now += 10.0
+        await probe(server)
+    finally:
+        release.set()
+        if not pending.cancelled():
+            await pending
+    assert create.await_count == (1 if event == "waiting" else 2)
+    expected = "original" if event == "waiting" else "replacement"
+    assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == expected
+
+
+@pytest.mark.asyncio
 async def test_catalog_unchanged_read_preserves_derived_initialize_instructions(monkeypatch):
     read_rows = AsyncMock(return_value=[_catalog_row()])
     _catalog_database(monkeypatch, read_rows)
