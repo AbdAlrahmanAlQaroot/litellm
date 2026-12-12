@@ -433,7 +433,7 @@ class _ToolListingSessionTracker:
         loop: Final = self._active_loop()
         for store in (self._entries, self._deferred):
             if (existing := store.get(session_key)) is not None and existing.timer is not None:
-                delay = self._remaining_delay(existing, loop)
+                delay: Final = self._remaining_delay(existing, loop)
                 existing.timer.cancel()
                 store[session_key] = _RetainedListingSession(existing.owner_key, existing.terminate, None, delay)
 
