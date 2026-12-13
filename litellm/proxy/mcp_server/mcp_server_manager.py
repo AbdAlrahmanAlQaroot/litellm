@@ -28,7 +28,7 @@ from collections.abc import (
 from contextlib import AbstractAsyncContextManager, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial
-from itertools import chain, groupby
+from itertools import chain, count, groupby
 from types import EllipsisType, MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeAlias, TypedDict, TypeVar, cast
 from urllib.parse import ParseResult, urlparse
@@ -2355,7 +2355,10 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
-        self._instruction_probe_generations: dict[str, object] = {}  # mutable-ok: reset when a server changes
+        # Keep the newest successful probe across routine refreshes. A definition
+        # change forgets the server's entry, so outstanding replies cannot repopulate it.
+        self._instruction_probe_ids = count()
+        self._minimum_instruction_probe: dict[str, int] = {}  # mutable-ok: advances on successful probes
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2727,9 +2730,18 @@ class MCPServerManager:
             return current
         raise HTTPException(status_code=503, detail="OAuth metadata discovery changed repeatedly; retry shortly")
 
-    def _remember_upstream_initialize_instructions(self, server: MCPServer, client: MCPClient) -> None:
+    def _remember_upstream_initialize_instructions(
+        self, server: MCPServer, client: MCPClient, *, probe_id: int | None = None
+    ) -> None:
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
         if raw and str(raw).strip() and not server.uses_auth_profile:
+            if probe_id is None:
+                self._minimum_instruction_probe.pop(server.server_id, None)
+            else:
+                minimum: Final = self._minimum_instruction_probe.get(server.server_id)
+                if minimum is None or probe_id < minimum:
+                    return
+                self._minimum_instruction_probe[server.server_id] = probe_id + 1
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
     async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
@@ -2774,7 +2786,8 @@ class MCPServerManager:
         # Record the attempt up-front so that a failure / empty response does not
         # cause every subsequent initialize request to re-open the upstream session.
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
-        generation: Final = self._instruction_probe_generations.setdefault(server.server_id, object())
+        probe_id: Final = next(self._instruction_probe_ids)
+        self._minimum_instruction_probe.setdefault(server.server_id, probe_id)
 
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
@@ -2794,11 +2807,7 @@ class MCPServerManager:
                 return "ok"
 
             await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-            if (
-                self._instruction_probe_generations.get(server.server_id) is generation
-                and server.server_id not in self._upstream_initialize_instructions_by_server_id
-            ):
-                self._remember_upstream_initialize_instructions(server, client)
+            self._remember_upstream_initialize_instructions(server, client, probe_id=probe_id)
         except Exception as e:
             verbose_logger.debug(
                 "Upstream initialize instructions prefetch failed for %s: %s",
@@ -2906,7 +2915,7 @@ class MCPServerManager:
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
-        self._instruction_probe_generations.clear()
+        self._minimum_instruction_probe.clear()
 
         # Track which aliases have been used to ensure only first occurrence is used
         used_aliases: Final = set[str]()
@@ -5145,6 +5154,7 @@ class MCPServerManager:
             and not server.uses_auth_profile
             and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
         ):
+            self._minimum_instruction_probe.pop(server.server_id, None)
             self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
@@ -5200,7 +5210,6 @@ class MCPServerManager:
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
-        self._instruction_probe_generations.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
         self._resource_discovery_cache.invalidate(server_id)
         self._template_discovery_cache.invalidate(server_id)
@@ -5211,6 +5220,7 @@ class MCPServerManager:
             invalidate_oauth_metadata_cache,
         )
 
+        self._minimum_instruction_probe.pop(server_id, None)
         self.invalidate_discovery_lists(server_id)
         self._drop_listed_tools(server_id)
         invalidate_oauth_metadata_cache(server_id)
