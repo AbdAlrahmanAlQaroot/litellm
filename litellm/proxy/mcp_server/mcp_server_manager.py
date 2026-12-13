@@ -2199,7 +2199,7 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
 
 
 class _PendingInstructionProbe:
-    """A unique marker prevents invalidated probes from repopulating the cache."""
+    pass
 
 
 class MCPServerManager:
@@ -2779,39 +2779,39 @@ class MCPServerManager:
         claim: Final = _PendingInstructionProbe()
         attempts[server_id] = claim
         try:
-            resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
-                server=server,
-                user_api_key_auth=None,
-                raise_on_missing=False,
-            )
-            extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
-            client: Final = await self.create_mcp_client(
-                server=server,
-                mcp_auth_header=None,
-                extra_headers=extra_headers,
-                stdio_env=None,
-            )
-
-            async def _noop(_session: object) -> str:
-                return "ok"
-
-            await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+            (result,) = await asyncio.gather(self._probe_initialize_instructions(server), return_exceptions=True)
+        except asyncio.CancelledError:
             if attempts.get(server_id) is claim:
-                self._remember_upstream_initialize_instructions(server, client)
-        except asyncio.CancelledError as exc:
-            if _listing_task_was_cancelled(exc):
-                if attempts.get(server_id) is claim:
-                    del attempts[server_id]
-                raise
-        except Exception as e:
-            verbose_logger.debug(
-                "Upstream initialize instructions prefetch failed for %s: %s",
-                server.name,
-                e,
-            )
-        finally:
-            if attempts.get(server_id) is claim:
-                attempts[server_id] = time.monotonic()
+                del attempts[server_id]
+            raise
+
+        if attempts.get(server_id) is not claim:
+            return
+        attempts[server_id] = time.monotonic()
+        if isinstance(result, BaseException):
+            verbose_logger.debug("Upstream initialize instructions prefetch failed for %s: %s", server.name, result)
+            return
+        self._remember_upstream_initialize_instructions(server, result)
+
+    async def _probe_initialize_instructions(self, server: MCPServer) -> MCPClient:
+        resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
+            server=server,
+            user_api_key_auth=None,
+            raise_on_missing=False,
+        )
+        extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
+        client: Final = await self.create_mcp_client(
+            server=server,
+            mcp_auth_header=None,
+            extra_headers=extra_headers,
+            stdio_env=None,
+        )
+
+        async def _noop(_session: object) -> str:
+            return "ok"
+
+        await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+        return client
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
