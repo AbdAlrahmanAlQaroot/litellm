@@ -20390,48 +20390,61 @@ async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", [False, True])
-@pytest.mark.parametrize("replacement", [False, True])
+@pytest.mark.parametrize("refresh", ["catalog", "discovery", "definition"])
+@pytest.mark.parametrize("order", ["alone", "original_first", "replacement_first", "empty_replacement"])
 async def test_instruction_probe_during_catalog_refresh(
-    monkeypatch: pytest.MonkeyPatch, changed: bool, replacement: bool
+    monkeypatch: pytest.MonkeyPatch, refresh: str, order: str
 ) -> None:
     from litellm.proxy.mcp_server import operations
 
     manager: Final = MCPServerManager()
     monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     server: Final = _discovery_server()
-    entered: Final = asyncio.Event()
-    release: Final = asyncio.Event()
+    entered: Final = [asyncio.Event(), asyncio.Event()]
+    release: Final = [asyncio.Event(), asyncio.Event()]
 
-    async def wait_for_first(_callback: object) -> None:
-        entered.set()
-        await release.wait()
+    def client(index: int, instructions: str) -> SimpleNamespace:
+        async def wait_for_release(_callback: object) -> None:
+            entered[index].set()
+            await release[index].wait()
 
-    old: Final = SimpleNamespace(run_with_session=wait_for_first, _last_initialize_instructions="original")
-    new: Final = SimpleNamespace(
-        run_with_session=AsyncMock(return_value=None), _last_initialize_instructions="replacement"
-    )
-    create: Final = AsyncMock(side_effect=[old, new])
+        return SimpleNamespace(run_with_session=wait_for_release, _last_initialize_instructions=instructions)
+
+    replacement: Final = "" if order == "empty_replacement" else "replacement"
+    create: Final = AsyncMock(side_effect=[client(0, "original"), client(1, replacement)])
     monkeypatch.setattr(manager, "create_mcp_client", create)
     probe: Final = manager.ensure_upstream_initialize_instructions_cached
-    pending: Final = asyncio.create_task(probe(server))
+    first: Final = asyncio.create_task(probe(server))
     try:
-        await asyncio.wait_for(entered.wait(), 3)
-        await probe(server)
+        await asyncio.wait_for(entered[0].wait(), 3)
         assert create.await_count == 1
-        if changed:
+        if refresh == "definition":
+            manager.invalidate_server_definition_caches(server.server_id)
+        elif refresh == "discovery":
             manager.invalidate_discovery_lists(server.server_id)
-        manager.clear_initialize_instructions()
-        if replacement:
-            await probe(server)
+        else:
+            manager.clear_initialize_instructions()
+
+        if order != "alone":
+            second: Final = asyncio.create_task(probe(server))
+            try:
+                await asyncio.wait_for(entered[1].wait(), 3)
+                if order == "original_first":
+                    release[0].set()
+                    await first
+                    expected: Final = None if refresh == "definition" else "original"
+                    assert operations._merge_gateway_initialize_instructions([server]) == expected
+            finally:
+                release[1].set()
+                await second
     finally:
-        release.set()
-        await pending
-    expected: Final = "replacement" if replacement else None if changed else "original"
-    assert operations._merge_gateway_initialize_instructions([server]) == expected
-    if expected:
-        await probe(server)
-        assert create.await_count == (2 if replacement else 1)
+        release[0].set()
+        await first
+    original: Final = None if refresh == "definition" else "original"
+    assert operations._merge_gateway_initialize_instructions([server]) == (
+        original if order == "alone" else replacement or original
+    )
+    assert create.await_count == (1 if order == "alone" else 2)
 
 
 @pytest.mark.asyncio
