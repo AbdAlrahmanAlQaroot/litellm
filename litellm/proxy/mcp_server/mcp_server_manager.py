@@ -2363,7 +2363,9 @@ class MCPServerManager:
         # probe for the same definition can still supply its instructions.
         self._instruction_probe_ids = count()
         self._first_instruction_probe: dict[str, int] = {}  # mutable-ok: per server definition
-        self._cached_instruction_probe: dict[str, int] = {}  # mutable-ok: per cached result
+        # None records a successful empty handshake. A cached tools/list must
+        # not bring back text the server has since stopped sending.
+        self._cached_instruction_probe: dict[str, int | None] = {}  # mutable-ok: per cached result
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2738,18 +2740,28 @@ class MCPServerManager:
     def _remember_upstream_initialize_instructions(
         self, server: MCPServer, client: MCPClient, *, probe_id: int | None = None
     ) -> None:
+        if server.uses_auth_profile:
+            return
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
-        if raw and str(raw).strip() and not server.uses_auth_profile:
-            if probe_id is not None:
-                first: Final = self._first_instruction_probe.get(server.server_id)
-                if first is None or probe_id < first:
-                    return
-                cached: Final = self._cached_instruction_probe.get(server.server_id)
-                if cached is not None and probe_id < cached:
-                    return
-                self._cached_instruction_probe[server.server_id] = probe_id
-            self._listed_instruction_fallbacks.discard(server.server_id)
-            self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
+        text: Final = str(raw).strip() if raw else ""
+        server_id: Final = server.server_id
+        if probe_id is not None:
+            first: Final = self._first_instruction_probe.get(server_id)
+            if first is None or probe_id < first:
+                return
+            cached: Final = self._cached_instruction_probe.get(server_id)
+            if cached is not None and probe_id < cached:
+                return
+            if not text:
+                self._cached_instruction_probe.setdefault(server_id, None)
+                if server_id in self._listed_instruction_fallbacks:
+                    self._listed_instruction_fallbacks.remove(server_id)
+                    self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
+                return
+            self._cached_instruction_probe[server_id] = probe_id
+        if text:
+            self._listed_instruction_fallbacks.discard(server_id)
+            self._upstream_initialize_instructions_by_server_id[server_id] = text
 
     async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
         """
@@ -5159,13 +5171,15 @@ class MCPServerManager:
         return listing.page_to_serve()
 
     def _remember_instructions_if_missing(self, server: MCPServer, seen_by_this_caller: str | None) -> None:
-        if (
-            seen_by_this_caller
-            and not server.uses_auth_profile
-            and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
-        ):
-            self._listed_instruction_fallbacks.add(server.server_id)
-            self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
+        if not seen_by_this_caller or server.uses_auth_profile:
+            return
+        server_id: Final = server.server_id
+        if server_id in self._cached_instruction_probe:
+            return
+        if self._upstream_initialize_instructions_by_server_id.get(server_id):
+            return
+        self._listed_instruction_fallbacks.add(server_id)
+        self._upstream_initialize_instructions_by_server_id[server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
         self,
