@@ -20460,7 +20460,7 @@ async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refresh", ["catalog", "discovery", "definition"])
-@pytest.mark.parametrize("order", ["alone", "original_first", "replacement_first", "empty_replacement"])
+@pytest.mark.parametrize("order", ["alone", "original_first", "replacement_first", "empty_replacement", "refresh_after_replacement"])
 async def test_instruction_probe_during_catalog_refresh(
     monkeypatch: pytest.MonkeyPatch, refresh: str, order: str
 ) -> None:
@@ -20506,12 +20506,15 @@ async def test_instruction_probe_during_catalog_refresh(
             finally:
                 release[1].set()
                 await second
+            if order == "refresh_after_replacement":
+                assert operations._merge_gateway_initialize_instructions([server]) == replacement
+                manager.clear_initialize_instructions()
     finally:
         release[0].set()
         await first
     original: Final = None if refresh == "definition" else "original"
     assert operations._merge_gateway_initialize_instructions([server]) == (
-        original if order == "alone" else replacement or original
+        original if order in ("alone", "refresh_after_replacement") else replacement or original
     )
     assert create.await_count == (1 if order == "alone" else 2)
 
