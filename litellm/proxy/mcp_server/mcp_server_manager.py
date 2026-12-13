@@ -2351,6 +2351,9 @@ class MCPServerManager:
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
+        # A cached tool list can outlive a catalog refresh. Its instructions are
+        # useful as a fallback, but the next handshake must still ask the server.
+        self._listed_instruction_fallbacks: set[str] = set()  # mutable-ok: tracks restored list entries
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
@@ -2740,6 +2743,7 @@ class MCPServerManager:
                 if minimum is None or probe_id < minimum:
                     return
                 self._minimum_instruction_probe[server.server_id] = probe_id + 1
+            self._listed_instruction_fallbacks.discard(server.server_id)
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
     async def ensure_upstream_initialize_instructions_cached(self, server: MCPServer) -> None:
@@ -2763,7 +2767,10 @@ class MCPServerManager:
             return
         if server.instructions and server.instructions.strip():
             return
-        if self._upstream_initialize_instructions_by_server_id.get(server.server_id):
+        if (
+            self._upstream_initialize_instructions_by_server_id.get(server.server_id)
+            and server.server_id not in self._listed_instruction_fallbacks
+        ):
             return
         if server.requires_per_user_auth:
             return
@@ -2911,8 +2918,7 @@ class MCPServerManager:
             mcp_aliases: Optional dictionary mapping aliases to server names from litellm_settings
         """
         verbose_logger.debug("Loading MCP Servers from config-----")
-        self._upstream_initialize_instructions_by_server_id.clear()
-        self._upstream_initialize_instructions_probed_at.clear()
+        self.clear_initialize_instructions()
         self._minimum_instruction_probe.clear()
 
         # Track which aliases have been used to ensure only first occurrence is used
@@ -5152,6 +5158,7 @@ class MCPServerManager:
             and not server.uses_auth_profile
             and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
         ):
+            self._listed_instruction_fallbacks.add(server.server_id)
             self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
@@ -5201,10 +5208,12 @@ class MCPServerManager:
         return listing
 
     def clear_initialize_instructions(self) -> None:
+        self._listed_instruction_fallbacks.clear()
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
 
     def invalidate_discovery_lists(self, server_id: str) -> None:
+        self._listed_instruction_fallbacks.discard(server_id)
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
