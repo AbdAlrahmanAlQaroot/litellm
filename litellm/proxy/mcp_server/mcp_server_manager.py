@@ -2198,10 +2198,6 @@ async def _gather_before_relaying_url_elicitation(tasks: Sequence[asyncio.Task[_
         raise rejection from None
 
 
-class _PendingInstructionProbe:
-    pass
-
-
 class MCPServerManager:
     _STDIO_ENV_TEMPLATE_PATTERN = STDIO_ENV_TEMPLATE_PATTERN
 
@@ -2355,8 +2351,11 @@ class MCPServerManager:
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
-        # A server has either an active probe or its monotonic completion time.
-        self._upstream_initialize_instructions_probed_at: dict[str, float | _PendingInstructionProbe] = {}
+        # Per-server monotonic timestamp of last upstream prefetch attempt (success,
+        # empty result, or failure). Used to throttle re-probes for servers that do
+        # not return instructions, and to apply a short cooldown after failures.
+        self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
+        self._instruction_probe_generations: dict[str, object] = {}  # mutable-ok: reset when a server changes
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2744,7 +2743,7 @@ class MCPServerManager:
           - auth preconditions match health_check_server's skip rules
             (per-user auth / missing static auth token / static headers that
             reference a per-user env var),
-          - the server has a probe in flight or its last probe finished within
+          - a prior probe attempt for this server is within
             MCP_HEALTH_CHECK_TIMEOUT seconds (the probe is a health-check-shaped
             op and already uses this knob for its inner call timeout; reusing it
             as the cooldown avoids reconnecting on every gateway initialize when
@@ -2768,50 +2767,44 @@ class MCPServerManager:
         ):
             return
 
-        attempts: Final = self._upstream_initialize_instructions_probed_at
-        server_id: Final = server.server_id
-        last: Final = attempts.get(server_id)
-        if isinstance(last, _PendingInstructionProbe) or (
-            last is not None and time.monotonic() - last < MCP_HEALTH_CHECK_TIMEOUT
-        ):
+        last_probed_at: Final = self._upstream_initialize_instructions_probed_at.get(server.server_id)
+        if last_probed_at is not None and (time.monotonic() - last_probed_at) < MCP_HEALTH_CHECK_TIMEOUT:
             return
 
-        claim: Final = _PendingInstructionProbe()
-        attempts[server_id] = claim  # publish before yielding so concurrent handshakes skip this server
+        # Record the attempt up-front so that a failure / empty response does not
+        # cause every subsequent initialize request to re-open the upstream session.
+        self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
+        generation: Final = self._instruction_probe_generations.setdefault(server.server_id, object())
+
         try:
-            (result,) = await asyncio.gather(self._probe_initialize_instructions(server), return_exceptions=True)
-        except asyncio.CancelledError:
-            if attempts.get(server_id) is claim:
-                del attempts[server_id]  # let the next handshake retry after caller cancellation
-            raise
+            resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
+                server=server,
+                user_api_key_auth=None,
+                raise_on_missing=False,
+            )
+            extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
+            client: Final = await self.create_mcp_client(
+                server=server,
+                mcp_auth_header=None,
+                extra_headers=extra_headers,
+                stdio_env=None,
+            )
 
-        if attempts.get(server_id) is not claim:
-            return
-        attempts[server_id] = time.monotonic()  # share the full cooldown from completion across requests
-        if isinstance(result, BaseException):
-            verbose_logger.debug("Upstream initialize instructions prefetch failed for %s: %s", server.name, result)
-            return
-        self._remember_upstream_initialize_instructions(server, result)
+            async def _noop(_session: object) -> str:
+                return "ok"
 
-    async def _probe_initialize_instructions(self, server: MCPServer) -> MCPClient:
-        resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
-            server=server,
-            user_api_key_auth=None,
-            raise_on_missing=False,
-        )
-        extra_headers: dict[str, str] | None = dict(resolved_static_headers) if resolved_static_headers else None
-        client: Final = await self.create_mcp_client(
-            server=server,
-            mcp_auth_header=None,
-            extra_headers=extra_headers,
-            stdio_env=None,
-        )
-
-        async def _noop(_session: object) -> str:
-            return "ok"
-
-        await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
-        return client
+            await asyncio.wait_for(client.run_with_session(_noop), timeout=MCP_HEALTH_CHECK_TIMEOUT)
+            if (
+                self._instruction_probe_generations.get(server.server_id) is generation
+                and server.server_id not in self._upstream_initialize_instructions_by_server_id
+            ):
+                self._remember_upstream_initialize_instructions(server, client)
+        except Exception as e:
+            verbose_logger.debug(
+                "Upstream initialize instructions prefetch failed for %s: %s",
+                server.name,
+                e,
+            )
 
     _ensure_upstream_initialize_instructions_cached = ensure_upstream_initialize_instructions_cached
 
@@ -2913,6 +2906,7 @@ class MCPServerManager:
         verbose_logger.debug("Loading MCP Servers from config-----")
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
+        self._instruction_probe_generations.clear()
 
         # Track which aliases have been used to ensure only first occurrence is used
         used_aliases: Final = set[str]()
@@ -5206,6 +5200,7 @@ class MCPServerManager:
     def invalidate_discovery_lists(self, server_id: str) -> None:
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
+        self._instruction_probe_generations.pop(server_id, None)
         self._prompt_discovery_cache.invalidate(server_id)
         self._resource_discovery_cache.invalidate(server_id)
         self._template_discovery_cache.invalidate(server_id)
