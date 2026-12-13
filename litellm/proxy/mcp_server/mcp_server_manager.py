@@ -2735,9 +2735,7 @@ class MCPServerManager:
     ) -> None:
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
         if raw and str(raw).strip() and not server.uses_auth_profile:
-            if probe_id is None:
-                self._minimum_instruction_probe.pop(server.server_id, None)
-            else:
+            if probe_id is not None:
                 minimum: Final = self._minimum_instruction_probe.get(server.server_id)
                 if minimum is None or probe_id < minimum:
                     return
@@ -5154,7 +5152,6 @@ class MCPServerManager:
             and not server.uses_auth_profile
             and not self._upstream_initialize_instructions_by_server_id.get(server.server_id)
         ):
-            self._minimum_instruction_probe.pop(server.server_id, None)
             self._upstream_initialize_instructions_by_server_id[server.server_id] = seen_by_this_caller
 
     async def _cached_or_upstream_tools(
