@@ -2358,10 +2358,12 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
-        # Keep the newest successful probe across routine refreshes. A definition
-        # change forgets the server's entry, so outstanding replies cannot repopulate it.
+        # Replacing a server rules out replies from its previous definition.
+        # A routine refresh only clears the cached winner, so another pending
+        # probe for the same definition can still supply its instructions.
         self._instruction_probe_ids = count()
-        self._minimum_instruction_probe: dict[str, int] = {}  # mutable-ok: advances on successful probes
+        self._first_instruction_probe: dict[str, int] = {}  # mutable-ok: per server definition
+        self._cached_instruction_probe: dict[str, int] = {}  # mutable-ok: per cached result
         # Last set of config server ids found shadowed by database rows. reload_servers_from_database
         # runs on the config-reload timer, so this keeps a standing misconfiguration from re-logging
         # the same warning every interval; a change in the set logs again.
@@ -2739,10 +2741,13 @@ class MCPServerManager:
         raw: Final[str | None] = getattr(client, "_last_initialize_instructions", None)
         if raw and str(raw).strip() and not server.uses_auth_profile:
             if probe_id is not None:
-                minimum: Final = self._minimum_instruction_probe.get(server.server_id)
-                if minimum is None or probe_id < minimum:
+                first: Final = self._first_instruction_probe.get(server.server_id)
+                if first is None or probe_id < first:
                     return
-                self._minimum_instruction_probe[server.server_id] = probe_id + 1
+                cached: Final = self._cached_instruction_probe.get(server.server_id)
+                if cached is not None and probe_id < cached:
+                    return
+                self._cached_instruction_probe[server.server_id] = probe_id
             self._listed_instruction_fallbacks.discard(server.server_id)
             self._upstream_initialize_instructions_by_server_id[server.server_id] = str(raw).strip()
 
@@ -2753,7 +2758,8 @@ class MCPServerManager:
         No-op when:
           - YAML/DB instructions are set on the server record,
           - server is OpenAPI (spec_path),
-          - non-empty upstream instructions are already cached,
+          - an upstream handshake already supplied non-empty instructions (a
+            restored tool listing is only a fallback),
           - auth preconditions match health_check_server's skip rules
             (per-user auth / missing static auth token / static headers that
             reference a per-user env var),
@@ -2792,7 +2798,7 @@ class MCPServerManager:
         # cause every subsequent initialize request to re-open the upstream session.
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
         probe_id: Final = next(self._instruction_probe_ids)
-        self._minimum_instruction_probe.setdefault(server.server_id, probe_id)
+        self._first_instruction_probe.setdefault(server.server_id, probe_id)
 
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
@@ -2919,7 +2925,7 @@ class MCPServerManager:
         """
         verbose_logger.debug("Loading MCP Servers from config-----")
         self.clear_initialize_instructions()
-        self._minimum_instruction_probe.clear()
+        self._first_instruction_probe.clear()
 
         # Track which aliases have been used to ensure only first occurrence is used
         used_aliases: Final = set[str]()
@@ -5208,11 +5214,13 @@ class MCPServerManager:
         return listing
 
     def clear_initialize_instructions(self) -> None:
+        self._cached_instruction_probe.clear()
         self._listed_instruction_fallbacks.clear()
         self._upstream_initialize_instructions_by_server_id.clear()
         self._upstream_initialize_instructions_probed_at.clear()
 
     def invalidate_discovery_lists(self, server_id: str) -> None:
+        self._cached_instruction_probe.pop(server_id, None)
         self._listed_instruction_fallbacks.discard(server_id)
         self._upstream_initialize_instructions_by_server_id.pop(server_id, None)
         self._upstream_initialize_instructions_probed_at.pop(server_id, None)
@@ -5226,7 +5234,7 @@ class MCPServerManager:
             invalidate_oauth_metadata_cache,
         )
 
-        self._minimum_instruction_probe.pop(server_id, None)
+        self._first_instruction_probe.pop(server_id, None)
         self.invalidate_discovery_lists(server_id)
         self._drop_listed_tools(server_id)
         invalidate_oauth_metadata_cache(server_id)
