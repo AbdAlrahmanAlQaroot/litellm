@@ -2258,6 +2258,56 @@ async def test_only_successful_handshakes_fetch_instructions(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("padding", [0, 4096])
+async def test_tool_call_never_contacts_an_unrelated_server(monkeypatch: pytest.MonkeyPatch, padding: int) -> None:
+    import httpx2
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server
+
+    target: Final = ProfileUpstream()
+    idle: Final = ProfileUpstream()
+
+    def route(request: httpx2.Request) -> httpx2.Response:
+        return target(request) if request.url.host == "plain.example.com" else idle(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(route))
+    manager.config_mcp_servers = {
+        "plain": plain_server(),
+        "idle": MCPServer(
+            server_id="idle",
+            name="idle",
+            alias="idle",
+            transport=MCPTransport.http,
+            url="https://idle.example.com/mcp",
+            allow_all_keys=True,
+        ),
+    }
+    install_profile_manager(monkeypatch, manager)
+    sessions: Final = StreamableHTTPSessionManager(app=gateway.server, stateless=True, json_response=True)
+    monkeypatch.setattr(gateway, "session_manager_stateless", sessions)
+    body: Final = b" " * padding + (
+        b'{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"plain-tool_anonymous","arguments":{}}}'
+    )
+    with _client_allowlist_patches({}, None):
+        async with (
+            sessions.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway.app), base_url="http://localhost") as client,
+        ):
+            response: Final = await client.post(
+                "/mcp/",
+                content=body,
+                headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+            )
+    assert response.status_code == 200
+    assert response.json()["result"]["content"][0]["text"] == "added"
+    assert target.authorizations("tools/call") == (None,)
+    assert idle.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 4096])
 async def test_late_method_keeps_the_transport_size_error(monkeypatch: pytest.MonkeyPatch, padding: int) -> None:
     from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 
