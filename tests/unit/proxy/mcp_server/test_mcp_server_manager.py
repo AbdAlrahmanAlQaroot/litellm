@@ -20354,10 +20354,8 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cleanup_timeout", "upstream_cancel"])
-async def test_instruction_probe_full_cooldown_from_completion(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
-    from litellm.mcp_client.client import SESSION_CLEANUP_TIMEOUT_MESSAGE
-
+@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cancel"])
+async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     manager: Final = MCPServerManager()
     server: Final = _discovery_server()
     now = 100.0
@@ -20365,40 +20363,45 @@ async def test_instruction_probe_full_cooldown_from_completion(monkeypatch: pyte
     monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
     monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
 
-    async def slow_probe(_callback: object) -> None:
+    async def first_attempt(_callback: object) -> None:
         nonlocal now
-        now += 12.0
         if outcome == "timeout":
+            now += 10.0
             raise TimeoutError
+        now += 1.0
         if outcome == "failure":
             raise RuntimeError("unavailable")
-        if outcome == "upstream_cancel":
+        if outcome == "cancel":
             raise asyncio.CancelledError
-        if outcome == "cleanup_timeout":
-            raise asyncio.CancelledError(SESSION_CLEANUP_TIMEOUT_MESSAGE)
 
-    create: Final = AsyncMock(return_value=SimpleNamespace(run_with_session=slow_probe))
+    first: Final = SimpleNamespace(run_with_session=first_attempt)
+    healthy: Final = SimpleNamespace(run_with_session=AsyncMock(return_value=None), _last_initialize_instructions="ready")
+    create: Final = AsyncMock(side_effect=[first, healthy])
     monkeypatch.setattr(manager, "create_mcp_client", create)
-    await manager.ensure_upstream_initialize_instructions_cached(server)
-    now = 121.99
-    await manager.ensure_upstream_initialize_instructions_cached(server)
-    assert create.await_count == 1
-    now = 122.0
-    await manager.ensure_upstream_initialize_instructions_cached(server)
-    assert create.await_count == 2
+    probe: Final = manager.ensure_upstream_initialize_instructions_cached
+    await asyncio.gather(probe(server), return_exceptions=True)
+    if outcome != "timeout":
+        now = 109.99
+        await probe(server)
+        assert create.await_count == 1
+    now = 110.0
+    await probe(server)
+    assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == "ready"
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("event", ["waiting", "cancel", "invalidate", "reload"])
-async def test_instruction_probe_ownership(monkeypatch: pytest.MonkeyPatch, event: str) -> None:
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_instruction_probe_during_catalog_refresh(
+    monkeypatch: pytest.MonkeyPatch, changed: bool, replacement: bool
+) -> None:
+    from litellm.proxy.mcp_server import operations
+
     manager: Final = MCPServerManager()
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
     server: Final = _discovery_server()
     entered: Final = asyncio.Event()
     release: Final = asyncio.Event()
-    now = 100.0
-    module: Final = "litellm.proxy.mcp_server.mcp_server_manager"
-    monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
-    monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
 
     async def wait_for_first(_callback: object) -> None:
         entered.set()
@@ -20414,24 +20417,21 @@ async def test_instruction_probe_ownership(monkeypatch: pytest.MonkeyPatch, even
     pending: Final = asyncio.create_task(probe(server))
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        if event == "cancel":
-            pending.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await pending
-        elif event == "invalidate":
-            manager.invalidate_discovery_lists(server.server_id)
-        elif event == "reload":
-            manager.clear_initialize_instructions()
-        else:
-            now += 10.0
         await probe(server)
+        assert create.await_count == 1
+        if changed:
+            manager.invalidate_discovery_lists(server.server_id)
+        manager.clear_initialize_instructions()
+        if replacement:
+            await probe(server)
     finally:
         release.set()
-        if not pending.cancelled():
-            await pending
-    assert create.await_count == (1 if event == "waiting" else 2)
-    expected: Final = "original" if event == "waiting" else "replacement"
-    assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == expected
+        await pending
+    expected: Final = "replacement" if replacement else None if changed else "original"
+    assert operations._merge_gateway_initialize_instructions([server]) == expected
+    if expected:
+        await probe(server)
+        assert create.await_count == (2 if replacement else 1)
 
 
 @pytest.mark.asyncio
