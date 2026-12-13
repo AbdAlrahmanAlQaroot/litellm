@@ -17608,6 +17608,49 @@ def _declaring_instructions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("writer", ["cached_listing", "tool_call"])
+async def test_pending_initialize_keeps_fresh_instructions_after_another_writer(
+    monkeypatch: pytest.MonkeyPatch, writer: str
+) -> None:
+    from litellm.proxy.mcp_server import operations
+
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    server: Final = _server_with_tools_list_ttl(300)
+    upstream: Final = _DiscoveryUpstream()
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    served: Final = functools.partial(operations._merge_gateway_initialize_instructions, [server])
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def wait_for_probe(_callback: object) -> None:
+        entered.set()
+        await release.wait()
+
+    with _mcp_upstream(_declaring_instructions(upstream, lambda _: "old")):
+        await _list_discovery_tools(manager, server=server)
+        assert served() == "old"
+        manager.clear_initialize_instructions()
+        assert served() is None
+        client: Final = SimpleNamespace(run_with_session=wait_for_probe, _last_initialize_instructions="fresh")
+        with patch.object(manager, "create_mcp_client", AsyncMock(return_value=client)):
+            pending: Final = asyncio.create_task(manager.ensure_upstream_initialize_instructions_cached(server))
+            await asyncio.wait_for(entered.wait(), 3)
+        try:
+            if writer == "cached_listing":
+                await _list_discovery_tools(manager, server=server)
+                assert upstream.initializes == 1
+            else:
+                manager._remember_upstream_initialize_instructions(
+                    server, SimpleNamespace(_last_initialize_instructions="old")
+                )
+            assert served() == "old"
+        finally:
+            release.set()
+            await pending
+        assert served() == "fresh"
+
+
+@pytest.mark.asyncio
 async def test_tools_list_cache_outlives_an_instructions_clear_and_a_hit_puts_the_instructions_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
