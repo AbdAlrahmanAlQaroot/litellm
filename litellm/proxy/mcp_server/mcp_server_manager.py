@@ -2777,17 +2777,17 @@ class MCPServerManager:
             return
 
         claim: Final = _PendingInstructionProbe()
-        attempts[server_id] = claim
+        attempts[server_id] = claim  # rebind-ok: publish before yielding so concurrent handshakes skip this server
         try:
             (result,) = await asyncio.gather(self._probe_initialize_instructions(server), return_exceptions=True)
         except asyncio.CancelledError:
             if attempts.get(server_id) is claim:
-                del attempts[server_id]
+                del attempts[server_id]  # rebind-ok: let the next handshake retry after caller cancellation
             raise
 
         if attempts.get(server_id) is not claim:
             return
-        attempts[server_id] = time.monotonic()
+        attempts[server_id] = time.monotonic()  # rebind-ok: share the full cooldown from completion across requests
         if isinstance(result, BaseException):
             verbose_logger.debug("Upstream initialize instructions prefetch failed for %s: %s", server.name, result)
             return
