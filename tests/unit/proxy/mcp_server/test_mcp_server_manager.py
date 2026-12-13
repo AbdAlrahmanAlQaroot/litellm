@@ -17651,6 +17651,32 @@ async def test_pending_initialize_keeps_fresh_instructions_after_another_writer(
 
 
 @pytest.mark.asyncio
+async def test_cached_tools_restore_fallback_without_suppressing_the_next_initialize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server import operations
+
+    manager: Final = MCPServerManager(discovery_clock=_DiscoveryClock())
+    server: Final = _server_with_tools_list_ttl(300)
+    upstream: Final = _DiscoveryUpstream()
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+    served: Final = functools.partial(operations._merge_gateway_initialize_instructions, [server])
+
+    with _mcp_upstream(_declaring_instructions(upstream, lambda _: "old")):
+        await _list_discovery_tools(manager, server=server)
+        manager.clear_initialize_instructions()
+        await _list_discovery_tools(manager, server=server)
+        assert served() == "old"
+        assert upstream.initializes == 1
+
+    with _mcp_upstream(_declaring_instructions(upstream, lambda _: "fresh")):
+        await manager.ensure_upstream_initialize_instructions_cached(server)
+        assert served() == "fresh"
+        await manager.ensure_upstream_initialize_instructions_cached(server)
+        assert upstream.initializes == 2
+
+
+@pytest.mark.asyncio
 async def test_tools_list_cache_outlives_an_instructions_clear_and_a_hit_puts_the_instructions_back(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
