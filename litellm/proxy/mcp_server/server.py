@@ -13,7 +13,7 @@ import os
 import re
 import time
 import types
-from collections import Counter, deque
+from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence, Set
 from copy import copy
 from dataclasses import dataclass
@@ -139,6 +139,7 @@ _MCP_ROUTING_PEEK_MAX_BYTES: Final = 4096
 # ASGI scope keys carrying OTel request state into a stateful MCP message handler.
 _MCP_TRANSPORT_SPAN_SCOPE_KEY: Final = "litellm_otel_transport_span"
 _MCP_DESTINATIONS_SCOPE_KEY: Final = "litellm_otel_request_destinations"
+_MCP_INSTRUCTION_SOURCE: Final = "litellm_mcp_instruction_source"
 _MCP_REQUEST_AUTH_SNAPSHOT: Final = "litellm_mcp_request_auth_snapshot"
 _MCP_SSE_MESSAGE_TEAM_ID: Final = "litellm_mcp_sse_message_team_id"
 _USE_SSE_CONNECTION_TEAM: Final = object()
@@ -613,6 +614,7 @@ if MCP_AVAILABLE:
         GetPromptRequestParams,
         Implementation,
         InitializeRequest,
+        InitializeResult,
         InputRequiredResult,
         JSONRPCError,
         ListPromptsResult,
@@ -739,7 +741,23 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
-    server.middleware.extend((finish_scope_response, GatewayVersionPolicy(), _log_sdk_rejection))
+    async def _with_initialize_instructions(
+        ctx: ServerRequestContext[object, StarletteRequest], call_next: CallNext
+    ) -> HandlerResult:
+        result: Final = await call_next(ctx)
+        if ctx.method != "initialize" or not isinstance(result, InitializeResult):
+            return result
+        if not isinstance(ctx.request, StarletteRequest):
+            return result
+        source: Final = ctx.request.scope.get(_MCP_INSTRUCTION_SOURCE)
+        if not isinstance(source, _InstructionSource):
+            return result
+        instructions: Final = await source.resolve()
+        return result.model_copy(update={"instructions": instructions}) if instructions else result
+
+    server.middleware.extend(
+        (finish_scope_response, _with_initialize_instructions, GatewayVersionPolicy(), _log_sdk_rejection)
+    )
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
 
@@ -1298,6 +1316,24 @@ if MCP_AVAILABLE:
         raise_generic_mcp_access_denial,
     )
 
+    @dataclass(frozen=True, slots=True, repr=False)
+    class _InstructionSource:
+        servers: Sequence[MCPServer]
+
+        async def resolve(self) -> str | None:
+            # return_exceptions=True: a per-server probe failure (incl. CancelledError
+            # bubbled from anyio task group teardown on connection refused) must not
+            # cancel sibling probes or 500 the gateway initialize request.
+            await asyncio.gather(
+                *[
+                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
+                    for s in self.servers
+                    if s is not None and not s.uses_auth_profile
+                ],
+                return_exceptions=True,
+            )
+            return operations._merge_gateway_initialize_instructions(allowed_mcp_servers=self.servers)
+
     @contextlib.asynccontextmanager
     async def _gateway_initialize_instructions_request_scope(
         user_api_key_auth: UserAPIKeyAuth | None,
@@ -1306,8 +1342,8 @@ if MCP_AVAILABLE:
         scoped_server_endpoint: bool = False,
         is_initialize: bool = False,
         allow_unusable_profiles: bool = False,
-        truncated_initialize: bool = False,
-    ) -> AsyncIterator[None]:
+        defer_instructions: bool = False,
+    ) -> AsyncIterator[_InstructionSource]:
         allowed: Final = (
             (
                 await resolve_effective_servers(
@@ -1330,24 +1366,8 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        needs_instructions: Final = is_initialize or truncated_initialize
-        if allowed and needs_instructions:
-            # return_exceptions=True: a per-server probe failure (incl. CancelledError
-            # bubbled from anyio task group teardown on connection refused) must not
-            # cancel sibling probes or 500 the gateway initialize request.
-            await asyncio.gather(
-                *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
-                    for s in allowed
-                    if s is not None and not s.uses_auth_profile
-                ],
-                return_exceptions=True,
-            )
-        merged: Final = (
-            operations._merge_gateway_initialize_instructions(allowed_mcp_servers=allowed)
-            if needs_instructions
-            else None
-        )
+        source: Final = _InstructionSource(allowed)
+        merged: Final = await source.resolve() if is_initialize and not defer_instructions else None
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]
@@ -1357,7 +1377,7 @@ if MCP_AVAILABLE:
         instructions_token: Final = mcp_gateway_initialize_instructions.set(merged)
         server_name_token: Final = mcp_gateway_server_name.set(scoped_server_name)
         try:
-            yield
+            yield source
         finally:
             mcp_gateway_initialize_instructions.reset(instructions_token)
             mcp_gateway_server_name.reset(server_name_token)
@@ -1726,7 +1746,7 @@ if MCP_AVAILABLE:
         *,
         full_body: bool = False,
         already_read: int = 0,
-    ) -> tuple[deque[Message], bytes]:
+    ) -> tuple[list[Message], bytes]:
         """
         Read just enough of the request body to decide whether this is a
         JSON-RPC ``initialize`` call. Returns the consumed ASGI messages so
@@ -1741,7 +1761,7 @@ if MCP_AVAILABLE:
         routing decision. Modern interaction preflight requests the full body,
         which the SDK's single-exchange transport also requires.
         """
-        consumed_messages: Final[deque[Message]] = deque()
+        consumed_messages: Final[list[Message]] = []
         body_chunks: Final[list[bytes]] = []
         peeked_bytes = already_read
 
@@ -1781,7 +1801,7 @@ if MCP_AVAILABLE:
 
         return consumed_messages, b"".join(body_chunks)
 
-    _PeekedRead = tuple[deque[Message], bytes]
+    _PeekedRead = tuple[list[Message], bytes]
 
     class _LazyPeekedBody:
         """Reads the POST body for routing and auth only when first asked, so an
@@ -1794,7 +1814,7 @@ if MCP_AVAILABLE:
         def __init__(self, receive: Receive) -> None:
             self._receive = receive
             self._read: asyncio.Future[_PeekedRead] | None = None
-            self._consumed_messages: deque[Message] | None = None
+            self._consumed_messages: list[Message] | None = None
             self._peeked_body: bytes = b""
 
         def _start_read(self) -> asyncio.Future[_PeekedRead]:
@@ -1816,21 +1836,9 @@ if MCP_AVAILABLE:
                 return b""
             return await self.body()
 
-        async def truncated_initialize(self, peek_method: str | None) -> bool:
-            """Only instruction discovery needs to look past the capped routing peek."""
-            body: Final = await self.body()
-            if len(body) < _MCP_ROUTING_PEEK_MAX_BYTES:
-                return False
-            if peek_method is not None:
-                return peek_method == "initialize"
-            prefix: Final = body.lstrip()
-            if prefix and not prefix.startswith(b"{"):
-                return False
-            return _jsonrpc_request_method(await self.full_body()) == "initialize"
-
         async def full_body(self) -> bytes:
             await self.body()
-            consumed: Final = self._consumed_messages or deque[Message]()
+            consumed: Final = self._consumed_messages or []
             consumed_body: Final = b"".join(message.get("body", b"") or b"" for message in consumed)
             if len(consumed_body) > session_manager_stateless.max_request_body_size:
                 raise HTTPException(status_code=413, detail="Request body too large")
@@ -1839,12 +1847,12 @@ if MCP_AVAILABLE:
             rest_messages, rest_body = await _read_request_body_for_routing(
                 self._receive, full_body=True, already_read=len(consumed_body)
             )
-            consumed.extend(rest_messages)
+            self._consumed_messages = [*consumed, *rest_messages]
             return consumed_body + rest_body
 
         async def receive(self) -> Message:
             if self._consumed_messages:
-                return self._consumed_messages.popleft()
+                return self._consumed_messages.pop(0)
             return await self._receive()
 
     async def _handle_stale_mcp_session(
@@ -2708,7 +2716,6 @@ if MCP_AVAILABLE:
             ) = await extract_mcp_auth_context(scope, path)
             admit_mcp_request(scope, user_api_key_auth, mcp_servers)
             body: Final = await peek.body() if peek is not None else b""
-            peek_method: Final = _jsonrpc_text_method(body.decode("utf-8", errors="replace"))
             initialize_envelope: Final = _initialize_envelope(body)
             is_initialize: Final = initialize_envelope is not None
             scoped_server_endpoint: Final = len(_get_mcp_servers_in_path(path) or []) == 1
@@ -2991,10 +2998,11 @@ if MCP_AVAILABLE:
                         _client_ip,
                         scoped_server_endpoint=scoped_server_endpoint,
                         is_initialize=is_initialize,
-                        allow_unusable_profiles=peek_method in {"tools/call", "tools/list"},
-                        truncated_initialize=peek is not None and await peek.truncated_initialize(peek_method),
+                        defer_instructions=True,
+                        allow_unusable_profiles=_jsonrpc_text_method(body.decode("utf-8", errors="replace"))
+                        in {"tools/call", "tools/list"},
                     )
-                ):
+                ) as source:
                     if (
                         initialize_envelope is not None
                         and initialize_envelope.get("jsonrpc") == "2.0"
@@ -3011,6 +3019,8 @@ if MCP_AVAILABLE:
                             media_type="application/json",
                         )(scope, receive, send)
                         return
+                    if source is not None:
+                        scope[_MCP_INSTRUCTION_SOURCE] = source
                     await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
