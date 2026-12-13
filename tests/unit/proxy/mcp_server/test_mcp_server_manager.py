@@ -17651,8 +17651,9 @@ async def test_pending_initialize_keeps_fresh_instructions_after_another_writer(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["fresh", "", "   "], ids=["updated", "removed", "whitespace"])
 async def test_cached_tools_restore_fallback_without_suppressing_the_next_initialize(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, reply: str
 ) -> None:
     from litellm.proxy.mcp_server import operations
 
@@ -17669,11 +17670,15 @@ async def test_cached_tools_restore_fallback_without_suppressing_the_next_initia
         assert served() == "old"
         assert upstream.initializes == 1
 
-    with _mcp_upstream(_declaring_instructions(upstream, lambda _: "fresh")):
+    expected: Final = reply.strip() or None
+    with _mcp_upstream(_declaring_instructions(upstream, lambda _: reply)):
         await manager.ensure_upstream_initialize_instructions_cached(server)
-        assert served() == "fresh"
+        assert served() == expected
+        await _list_discovery_tools(manager, server=server)
+        assert served() == expected
         await manager.ensure_upstream_initialize_instructions_cached(server)
         assert upstream.initializes == 2
+        assert served() == expected
 
 
 @pytest.mark.asyncio
