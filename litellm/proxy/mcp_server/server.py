@@ -1324,13 +1324,12 @@ if MCP_AVAILABLE:
         def _current(self, server: MCPServer) -> bool:
             return operations.global_mcp_server_manager.is_current_instruction_source(server, self.version)
 
-        async def _probe(self, server: MCPServer) -> tuple[str, str] | None:
+        async def _probe(self, server: MCPServer) -> tuple[str, str | None] | None:
             if not self._current(server):
                 return None
             manager: Final = operations.global_mcp_server_manager
-            await manager.ensure_upstream_initialize_instructions_cached(server)
-            text: Final = manager.upstream_instructions(server.server_id)
-            return (server.server_id, text) if text else None
+            reply: Final = await manager.ensure_upstream_initialize_instructions_cached(server)
+            return reply or manager.completed_instruction_probe(server.server_id)
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
@@ -2682,6 +2681,7 @@ if MCP_AVAILABLE:
 
     async def handle_streamable_http_mcp(scope: Scope, receive: Receive, send: Send) -> None:
         """Handle MCP requests through StreamableHTTP."""
+        started: bool = False  # rebind-ok: once headers leave we cannot send another status
         try:
             reject_disallowed_mcp_origin(StarletteRequest(scope))
             bad_version: Final = unsupported_protocol_version(scope)
@@ -3028,9 +3028,16 @@ if MCP_AVAILABLE:
                         scope[_MCP_INSTRUCTION_SOURCE] = source
                     local_send: Final = scope_response or send
                     if use_stateful and is_initialize:
+
+                        async def send_initialization(message: Message) -> None:
+                            nonlocal started
+                            await local_send(message)
+                            if message["type"] == "http.response.start":
+                                started = True
+
                         async with _stateful_initialize_stream(
                             receive,
-                            local_send,
+                            send_initialization,
                             auth_user,
                             _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
                             _track_initialized_stateful_session,
@@ -3080,6 +3087,8 @@ if MCP_AVAILABLE:
             # 500 that surfaces as a cancelled tool call.
             raise _proxy_exception_to_http_exception(e)
         except Exception as e:
+            if started:
+                raise
             verbose_logger.exception("Error handling MCP request: %s", e)
             # Try to send a graceful error response for non-HTTP exceptions
             try:
@@ -3425,6 +3434,12 @@ if MCP_AVAILABLE:
             client_ip=client_ip,
         )
 
+    async def _discard_unpublished_session(session_id: str) -> None:
+        transport: Final = _stateful_server_instances().pop(session_id, None)
+        _remove_stateful_session_tracking(session_id)
+        if transport is not None:
+            await asyncio.shield(transport.terminate())
+
     @contextlib.asynccontextmanager
     async def _stateful_initialize_stream(
         receive: Receive,
@@ -3475,8 +3490,8 @@ if MCP_AVAILABLE:
                 if body == b"" or heartbeat:
                     return
                 await send(pending_start[0])
+                pending_start = None  # rebind-ok: the client now owns the session ID
                 await send(message)
-                pending_start = None  # rebind-ok: the session reached the client
                 return
             await send(message)
 
@@ -3485,12 +3500,11 @@ if MCP_AVAILABLE:
         finally:
             if pending_start is not None:
                 # A cancelled opening request has no client to close the session.
-                abandoned: Final = pending_start[1]
-                transport: Final = _stateful_server_instances().pop(abandoned, None)
-                _remove_stateful_session_tracking(abandoned)
-                if transport is not None:
-                    await asyncio.shield(transport.terminate())
-        if pending_start is not None and not disconnected.is_set():
+                await _discard_unpublished_session(pending_start[1])
+        if pending_start is not None:
+            if disconnected.is_set():
+                # The ASGI bridge also needs a terminal result before headers.
+                raise HTTPException(status_code=499, detail="Client disconnected during MCP initialization")
             raise RuntimeError("MCP initialization ended without a response body")
 
     def get_auth_context() -> tuple[
