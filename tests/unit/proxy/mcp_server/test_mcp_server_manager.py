@@ -17647,12 +17647,13 @@ async def test_inflight_requests_only_populate_instructions_for_the_same_server(
             else:
                 assert (await manager.call_tool("plain", "add", {})).content
 
-    current = original
+    current: Final = (
+        original.model_copy(update={"url": "https://replacement.example.com/mcp"}) if replace_server else original
+    )
     pending: Final = asyncio.create_task(request())
     try:
         await asyncio.wait_for(entered.wait(), timeout=3)
         if replace_server:
-            current = original.model_copy(update={"url": "https://replacement.example.com/mcp"})
             manager.config_mcp_servers = {"plain": current}
             manager.invalidate_server_definition_caches("plain")
             await manager.ensure_upstream_initialize_instructions_cached(current)
@@ -20489,17 +20490,19 @@ async def test_catalog_failed_openapi_row_does_not_publish_partial_handlers(monk
 async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     manager: Final = MCPServerManager()
     server: Final = _discovery_server()
-    now = 100.0
     module: Final = "litellm.proxy.mcp_server.mcp_server_manager"
-    monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
+
+    def set_time(now: float) -> None:
+        monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: now))
+
+    set_time(100.0)
     monkeypatch.setattr(f"{module}.MCP_HEALTH_CHECK_TIMEOUT", 10.0)
 
     async def first_attempt(_callback: object) -> None:
-        nonlocal now
         if outcome == "timeout":
-            now += 10.0
+            set_time(110.0)
             raise TimeoutError
-        now += 1.0
+        set_time(101.0)
         if outcome == "failure":
             raise RuntimeError("unavailable")
         if outcome == "cancel":
@@ -20514,10 +20517,10 @@ async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPa
     probe: Final = manager.ensure_upstream_initialize_instructions_cached
     await asyncio.gather(probe(server), return_exceptions=True)
     if outcome != "timeout":
-        now = 109.99
+        set_time(109.99)
         await probe(server)
         assert create.await_count == 1
-    now = 110.0
+    set_time(110.0)
     await probe(server)
     assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == "ready"
 
