@@ -17608,6 +17608,63 @@ def _declaring_instructions(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace_server", [False, True])
+@pytest.mark.parametrize("operation", ["health", "list", "call"])
+async def test_inflight_requests_only_populate_instructions_for_the_same_server(
+    monkeypatch: pytest.MonkeyPatch, replace_server: bool, operation: str
+) -> None:
+    from litellm.proxy.mcp_server import operations
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server
+
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    original: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.host == "plain.example.com":
+            entered.set()
+            await release.wait()
+        response: Final = upstream(request)
+        if response.status_code == 200 and response.content:
+            payload: Final = response.json()
+            if "instructions" in payload["result"]:
+                payload["result"]["instructions"] = request.url.host
+                return httpx2.Response(200, json=payload)
+        return response
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager.config_mcp_servers = {"plain": original}
+    manager.tool_name_to_mcp_server_name_mapping = {"add": "plain", "plain-add": "plain"}
+    monkeypatch.setattr(operations, "global_mcp_server_manager", manager)
+
+    async def request() -> None:
+        async with manager.catalog.operation():
+            if operation == "health":
+                assert (await manager.health_check_server("plain")).status == "healthy"
+            elif operation == "list":
+                assert (await manager.get_tools_page(original)).tools
+            else:
+                assert (await manager.call_tool("plain", "add", {})).content
+
+    current = original
+    pending: Final = asyncio.create_task(request())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        if replace_server:
+            current = original.model_copy(update={"url": "https://replacement.example.com/mcp"})
+            manager.config_mcp_servers = {"plain": current}
+            manager.invalidate_server_definition_caches("plain")
+            await manager.ensure_upstream_initialize_instructions_cached(current)
+    finally:
+        release.set()
+        await pending
+
+    expected: Final = "replacement.example.com" if replace_server else "plain.example.com"
+    assert operations._merge_gateway_initialize_instructions([current]) == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("writer", ["cached_listing", "tool_call"])
 async def test_pending_initialize_keeps_fresh_instructions_after_another_writer(
     monkeypatch: pytest.MonkeyPatch, writer: str
@@ -20449,7 +20506,9 @@ async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPa
             raise asyncio.CancelledError
 
     first: Final = SimpleNamespace(run_with_session=first_attempt)
-    healthy: Final = SimpleNamespace(run_with_session=AsyncMock(return_value=None), _last_initialize_instructions="ready")
+    healthy: Final = SimpleNamespace(
+        run_with_session=AsyncMock(return_value=None), _last_initialize_instructions="ready"
+    )
     create: Final = AsyncMock(side_effect=[first, healthy])
     monkeypatch.setattr(manager, "create_mcp_client", create)
     probe: Final = manager.ensure_upstream_initialize_instructions_cached
@@ -20465,7 +20524,9 @@ async def test_instruction_probe_retries_from_start(monkeypatch: pytest.MonkeyPa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("refresh", ["catalog", "discovery", "definition"])
-@pytest.mark.parametrize("order", ["alone", "original_first", "replacement_first", "empty_replacement", "refresh_after_replacement"])
+@pytest.mark.parametrize(
+    "order", ["alone", "original_first", "replacement_first", "empty_replacement", "refresh_after_replacement"]
+)
 async def test_instruction_probe_during_catalog_refresh(
     monkeypatch: pytest.MonkeyPatch, refresh: str, order: str
 ) -> None:
