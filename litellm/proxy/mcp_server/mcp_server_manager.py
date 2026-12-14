@@ -5267,12 +5267,23 @@ class MCPServerManager:
         self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
 
     def is_current_instruction_source(self, server: MCPServer, version: int) -> bool:
-        if server.uses_auth_profile or self._definition_versions.get(server.server_id, 0) <= version:
+        if self._definition_versions.get(server.server_id, 0) <= version:
             return True
-        # Selection itself can reload the catalog and return a copy of the
-        # new definition. Only that definition may read its shared cache.
         current: Final = self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id)
-        return current is not None and self.resolve_oauth2_flow_for_request(current) == server
+        if current is None:
+            return False
+        # Configured text belongs to its label, even for a profile-specific
+        # copy. Changing only a timeout cannot change either part of the reply.
+        if server.instructions and server.instructions.strip():
+            return (
+                current.instructions == server.instructions
+                and current.alias == server.alias
+                and current.server_name == server.server_name
+                and current.name == server.name
+            )
+        # Selection may itself have reloaded the catalog. Only the current
+        # effective definition may read or populate the shared cache.
+        return self.resolve_oauth2_flow_for_request(current) == server
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.
