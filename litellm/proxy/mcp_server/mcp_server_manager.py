@@ -5234,6 +5234,11 @@ class MCPServerManager:
             self._tool_discovery_cache.keep(key, listing)
         return listing
 
+    def upstream_instructions(self, server_id: str, completed: str | None = None) -> str | None:
+        if server_id in self._cached_instruction_probe:
+            return self._upstream_initialize_instructions_by_server_id.get(server_id)
+        return self._upstream_initialize_instructions_by_server_id.get(server_id, completed)
+
     def clear_initialize_instructions(self) -> None:
         self._cached_instruction_probe.clear()
         self._listed_instruction_fallbacks.clear()

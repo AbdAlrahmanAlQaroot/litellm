@@ -1324,22 +1324,28 @@ if MCP_AVAILABLE:
         def _current(self, server: MCPServer) -> bool:
             return operations.global_mcp_server_manager.is_current_instruction_source(server, self.version)
 
-        async def _probe(self, server: MCPServer) -> None:
-            if self._current(server):
-                await operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(server)
+        async def _probe(self, server: MCPServer) -> tuple[str, str] | None:
+            if not self._current(server):
+                return None
+            manager: Final = operations.global_mcp_server_manager
+            await manager.ensure_upstream_initialize_instructions_cached(server)
+            text: Final = manager.upstream_instructions(server.server_id)
+            return (server.server_id, text) if text else None
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
-            await asyncio.gather(
+            replies: Final = await asyncio.gather(
                 *(self._probe(s) for s in self.servers if s is not None and not s.uses_auth_profile),
                 return_exceptions=True,
             )
+            # A refresh can clear the first answer while a slower peer is still opening.
+            completed: Final = dict(reply for reply in replies if isinstance(reply, tuple))
             # A replacement during upload or probing can reuse the ID. Never
             # attach its cached instructions to the previous server's alias.
             return operations._merge_gateway_initialize_instructions(
-                allowed_mcp_servers=[s for s in self.servers if self._current(s)]
+                allowed_mcp_servers=[s for s in self.servers if self._current(s)], completed=completed
             )
 
     @contextlib.asynccontextmanager

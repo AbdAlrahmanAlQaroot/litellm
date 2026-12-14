@@ -13175,3 +13175,42 @@ def test_legacy_sse_message_billing_auth_inherits_and_overrides_team_id() -> Non
         connection,
     )
     assert cleared is not None and cleared.mcp_passthrough_team_id is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["refresh", "replacement", "newer"])
+async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    fast: Final = plain_server()
+    slow: Final = fast.model_copy(update={"server_id": "slow", "alias": "slow"})
+    manager: Final = profile_manager(fast, ProfileUpstream())
+    install_profile_manager(monkeypatch, manager)
+    done: Final = asyncio.Event()
+
+    async def probe(server: MCPServer) -> None:
+        if server is fast:
+            manager._upstream_initialize_instructions_by_server_id["plain"] = "First guide"
+            done.set()
+            return
+        await done.wait()
+        manager.clear_initialize_instructions()
+        if change == "replacement":
+            manager.invalidate_server_definition_caches("plain")
+            manager.config_mcp_servers.pop("plain")
+        if change == "newer":
+            manager._upstream_initialize_instructions_by_server_id["plain"] = "Updated guide"
+
+    async def allowed(**_kwargs: object) -> list[MCPServer]:
+        return [fast, slow]
+
+    monkeypatch.setattr(manager, "ensure_upstream_initialize_instructions_cached", probe)
+    monkeypatch.setattr(mcp_operations, "get_usable_mcp_servers", allowed)
+    async with gateway._gateway_initialize_instructions_request_scope(None, None, None, is_initialize=True):
+        expected: Final = {"refresh": "First guide", "replacement": None, "newer": "Updated guide"}
+        assert gateway.mcp_gateway_initialize_instructions.get() == expected[change]
+    if change == "refresh":
+        assert not manager._upstream_initialize_instructions_by_server_id
