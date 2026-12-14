@@ -2988,16 +2988,6 @@ if MCP_AVAILABLE:
                 request_auth: Final = auth_user.user_api_key_auth
                 if use_stateful or (request_auth is not None and request_auth.mcp_passthrough_team_id is not None):
                     scope[_MCP_REQUEST_AUTH_SNAPSHOT] = copy(auth_user)
-                local_send = scope_response or send
-                if use_stateful and is_initialize:
-                    local_send = _wrap_send_with_stateful_session_auth_context(
-                        local_send,
-                        auth_user,
-                        _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
-                        _track_initialized_stateful_session,
-                        client_info=_extract_initialize_client_info(body),
-                    )
-
                 async with (
                     contextlib.nullcontext()
                     if defer_upstream_probes
@@ -3030,7 +3020,18 @@ if MCP_AVAILABLE:
                         return
                     if source is not None:
                         scope[_MCP_INSTRUCTION_SOURCE] = source
-                    await target_manager.handle_request(scope, receive, local_send)
+                    local_send: Final = scope_response or send
+                    if use_stateful and is_initialize:
+                        async with _wrap_send_with_stateful_session_auth_context(
+                            local_send,
+                            auth_user,
+                            _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
+                            _track_initialized_stateful_session,
+                            client_info=_extract_initialize_client_info(body),
+                        ) as initialize_send:
+                            await target_manager.handle_request(scope, receive, initialize_send)
+                    else:
+                        await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
                         _remove_stateful_session_tracking(session_id)
 
@@ -3417,14 +3418,15 @@ if MCP_AVAILABLE:
             client_ip=client_ip,
         )
 
-    def _wrap_send_with_stateful_session_auth_context(
+    @contextlib.asynccontextmanager
+    async def _wrap_send_with_stateful_session_auth_context(
         send: Send,
         auth_user: MCPAuthenticatedUser,
         owner_fingerprint: str,
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
-    ) -> Send:
-        pending_start: Message | None = None  # rebind-ok: the SDK sends headers before it resolves instructions
+    ) -> AsyncGenerator[Send, None]:
+        pending_start: tuple[Message, str] | None = None  # rebind-ok: the SDK starts before it resolves instructions
 
         async def wrapped_send(message: Message) -> None:
             nonlocal pending_start
@@ -3444,16 +3446,38 @@ if MCP_AVAILABLE:
                         if client_info is not None:
                             _stateful_session_client_info[session_id] = client_info
                         if message.get("status") == 200:
-                            pending_start = message
+                            pending_start = (message, session_id)
                             return
                         break
             if pending_start is not None:
-                start: Final = pending_start
-                pending_start = None  # rebind-ok: flush headers only once per stream
-                await send(start)
+                # A heartbeat can precede the first event on a slow upstream.
+                body: Final = message.get("body")
+                if (
+                    isinstance(body, bytes)
+                    and body.startswith(b":")
+                    and all(not line or line.startswith(b":") for line in body.splitlines())
+                ):
+                    return
+                if body == b"":
+                    return
+                await send(pending_start[0])
+                await send(message)
+                pending_start = None  # rebind-ok: the session reached the client
+                return
             await send(message)
 
-        return wrapped_send
+        try:
+            yield wrapped_send
+        finally:
+            if pending_start is not None:
+                # A cancelled opening request has no client to close the session.
+                abandoned: Final = pending_start[1]
+                transport: Final = _stateful_server_instances().pop(abandoned, None)
+                _remove_stateful_session_tracking(abandoned)
+                if transport is not None:
+                    await asyncio.shield(transport.terminate())
+        if pending_start is not None:
+            raise RuntimeError("MCP initialization ended without a response body")
 
     def get_auth_context() -> tuple[
         UserAPIKeyAuth | None,

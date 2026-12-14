@@ -3135,37 +3135,36 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
     async def send(message):
         sent_messages.append(message)
 
-    wrapped_send = mcp_server._wrap_send_with_stateful_session_auth_context(
-        send,
-        auth_user,
-        "owner-fingerprint",
-    )
     token = mcp_server.auth_context_var.set(previous_auth_user)
     try:
-        await wrapped_send(
-            {
-                "type": "http.response.start",
-                "headers": [("mcp-session-id", session_id)],
-            }
-        )
+        async with mcp_server._wrap_send_with_stateful_session_auth_context(
+            send, auth_user, "owner-fingerprint"
+        ) as wrapped_send:
+            await wrapped_send(
+                {
+                    "type": "http.response.start",
+                    "headers": [("mcp-session-id", session_id)],
+                }
+            )
 
-        assert mcp_server.auth_context_var.get() is auth_user
-        assert mcp_server._stateful_session_auth_contexts[session_id] is auth_user
-        assert mcp_server._stateful_session_owners[session_id] == "owner-fingerprint"
-        assert session_id in mcp_server._stateful_session_auth_context_last_seen
-        assert sent_messages == [
-            {
-                "type": "http.response.start",
-                "headers": [("mcp-session-id", session_id)],
-            }
-        ]
+            assert mcp_server.auth_context_var.get() is auth_user
+            assert mcp_server._stateful_session_auth_contexts[session_id] is auth_user
+            assert mcp_server._stateful_session_owners[session_id] == "owner-fingerprint"
+            assert session_id in mcp_server._stateful_session_auth_context_last_seen
+            assert sent_messages == [
+                {
+                    "type": "http.response.start",
+                    "headers": [("mcp-session-id", session_id)],
+                }
+            ]
     finally:
         mcp_server.auth_context_var.reset(token)
         mcp_server._remove_stateful_session_tracking(session_id)
 
 
 @pytest.mark.asyncio
-async def test_initialize_request_tracks_active_session_after_response_header():
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "stopped"])
+async def test_initialize_request_tracks_active_session_after_response_header(outcome):
     try:
         from litellm.proxy.mcp_server import server as mcp_server
         from litellm.proxy.mcp_server.server import (
@@ -3199,6 +3198,7 @@ async def test_initialize_request_tracks_active_session_after_response_header():
         await se(
             {
                 "type": "http.response.start",
+                "status": 200,
                 "headers": [(b"mcp-session-id", session_id.encode())],
             }
         )
@@ -3209,10 +3209,21 @@ async def test_initialize_request_tracks_active_session_after_response_header():
         )
         await mcp_server._purge_expired_stateful_session_auth_contexts(now=now)
         assert session_id in mcp_server._stateful_session_auth_contexts
+        await se({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
+        send.assert_not_awaited()
+        if outcome == "cancelled":
+            raise asyncio.CancelledError
+        if outcome == "complete":
+            await se({"type": "http.response.body", "body": b"{}"})
+        else:
+            await se({"type": "http.response.body", "body": b""})
 
     async def stateless_handle(s, r, se):
         raise AssertionError("initialize request should use stateful manager")
 
+    transport: Final = AsyncMock()
+    instances: Final = {session_id: transport}
+    send: Final = AsyncMock()
     try:
         with (
             patch(
@@ -3239,12 +3250,27 @@ async def test_initialize_request_tracks_active_session_after_response_header():
                 "handle_request",
                 side_effect=stateless_handle,
             ),
-            patch.object(session_manager_stateful, "_server_instances", {}),
+            patch.object(session_manager_stateful, "_server_instances", instances),
         ):
-            await handle_streamable_http_mcp(scope, receive, AsyncMock())
+            if outcome == "cancelled":
+                with pytest.raises(asyncio.CancelledError):
+                    await handle_streamable_http_mcp(scope, receive, send)
+            else:
+                await handle_streamable_http_mcp(scope, receive, send)
 
         assert session_id not in mcp_server._stateful_session_active_request_counts
-        assert session_id in mcp_server._stateful_session_auth_contexts
+        if outcome == "complete":
+            assert session_id in mcp_server._stateful_session_auth_contexts
+            assert session_id in instances
+            assert send.await_args_list[0].args[0]["status"] == 200
+        else:
+            assert session_id not in mcp_server._stateful_session_auth_contexts
+            assert session_id not in instances
+            transport.terminate.assert_awaited_once()
+            if outcome == "cancelled":
+                send.assert_not_awaited()
+            else:
+                assert send.await_args_list[0].args[0]["status"] == 500
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
 
