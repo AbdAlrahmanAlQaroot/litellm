@@ -66,7 +66,8 @@ def map_wheel(wheel: Path, *, source: Path | None = None) -> None:
         entries: Final = tuple(
             (_info(info), archive.read(info))
             for info in archive.infolist()
-            if info != records[0]
+            if not info.is_dir()
+            and info != records[0]
             and not info.filename.endswith(SOURCE_ALIAS)
             and (source is None or not info.filename.startswith(f"{PACKAGE_DIR}/"))
         )
