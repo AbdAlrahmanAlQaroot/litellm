@@ -2263,7 +2263,33 @@ async def test_only_successful_handshakes_fetch_instructions(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["plain", "other"])
+@pytest.mark.parametrize("configured", [True, False])
+async def test_initialize_uses_server_loaded_during_selection(
+    monkeypatch: pytest.MonkeyPatch, configured: bool
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    original: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(original, upstream)
+    install_profile_manager(monkeypatch, manager)
+    selected: Final = original.model_copy(update={"instructions": "Fresh guide" if configured else None})
+
+    async def reload(**_kwargs: object) -> list[MCPServer]:
+        manager.invalidate_server_definition_caches(original.server_id)
+        manager.config_mcp_servers[original.server_id] = selected
+        return [selected]
+
+    monkeypatch.setattr(mcp_operations, "_get_allowed_mcp_servers", reload)
+    async with gateway._gateway_initialize_instructions_request_scope(
+        None, None, None, is_initialize=True, defer_instructions=True
+    ) as source:
+        assert await source.resolve() == ("Fresh guide" if configured else "instructions for anonymous")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["plain", "other", "refresh"])
 async def test_streaming_initialize_does_not_mix_server_definitions(
     monkeypatch: pytest.MonkeyPatch, changed: str
 ) -> None:
@@ -2276,10 +2302,14 @@ async def test_streaming_initialize_does_not_mix_server_definitions(
 
     async def upload() -> AsyncIterator[bytes]:
         yield _INITIALIZE[:-1] + b" " * 4352
-        manager.invalidate_server_definition_caches(changed)
-        manager.config_mcp_servers[changed] = original.model_copy(
-            update={"server_id": changed, "alias": "replacement", "url": "https://replacement.example.com/mcp"}
-        )
+        if changed == "refresh":
+            manager.invalidate_discovery_lists(original.server_id)
+            manager._drop_listed_tools(original.server_id)
+        else:
+            manager.invalidate_server_definition_caches(changed)
+            manager.config_mcp_servers[changed] = original.model_copy(
+                update={"server_id": changed, "alias": "replacement", "url": "https://replacement.example.com/mcp"}
+            )
         yield b"}"
 
     async with _initialization_client(monkeypatch) as client:
