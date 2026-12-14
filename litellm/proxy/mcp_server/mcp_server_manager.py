@@ -2349,6 +2349,9 @@ class MCPServerManager:
         }
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
+        # A shared clock lets a request remember its start in constant space.
+        # Only a changed server receives the new generation.
+        self.server_definition_version = 0
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # A cached tool list can outlive a catalog refresh. Its instructions are
@@ -5258,7 +5261,8 @@ class MCPServerManager:
 
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
-        self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
+        self.server_definition_version += 1
+        self._listed_tools_generations[server_id] = self.server_definition_version
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.

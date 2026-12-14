@@ -1319,20 +1319,28 @@ if MCP_AVAILABLE:
     @dataclass(frozen=True, slots=True, repr=False)
     class _InstructionSource:
         servers: Sequence[MCPServer]
+        version: int
+
+        def _unchanged(self, server: MCPServer) -> bool:
+            return operations.global_mcp_server_manager.listed_tools_generation(server.server_id) <= self.version
+
+        async def _probe(self, server: MCPServer) -> None:
+            if self._unchanged(server):
+                await operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(server)
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
             # bubbled from anyio task group teardown on connection refused) must not
             # cancel sibling probes or 500 the gateway initialize request.
             await asyncio.gather(
-                *[
-                    operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(s)
-                    for s in self.servers
-                    if s is not None and not s.uses_auth_profile
-                ],
+                *(self._probe(s) for s in self.servers if s is not None and not s.uses_auth_profile),
                 return_exceptions=True,
             )
-            return operations._merge_gateway_initialize_instructions(allowed_mcp_servers=self.servers)
+            # A replacement during upload or probing can reuse the ID. Never
+            # attach its cached instructions to the previous server's alias.
+            return operations._merge_gateway_initialize_instructions(
+                allowed_mcp_servers=[s for s in self.servers if self._unchanged(s)]
+            )
 
     @contextlib.asynccontextmanager
     async def _gateway_initialize_instructions_request_scope(
@@ -1344,6 +1352,7 @@ if MCP_AVAILABLE:
         allow_unusable_profiles: bool = False,
         defer_instructions: bool = False,
     ) -> AsyncIterator[_InstructionSource]:
+        version: Final = operations.global_mcp_server_manager.server_definition_version
         allowed: Final = (
             (
                 await resolve_effective_servers(
@@ -1366,7 +1375,7 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        source: Final = _InstructionSource(allowed)
+        source: Final = _InstructionSource(allowed, version)
         merged: Final = await source.resolve() if is_initialize and not defer_instructions else None
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
