@@ -1311,10 +1311,11 @@ if MCP_AVAILABLE:
             if not self._current(server):
                 return None
             manager: Final = operations.global_mcp_server_manager
+            started: Final = manager.begin_instruction_read(server.server_id)
             if not self.initializing and manager.upstream_instructions(server.server_id, None):
                 return None
             await manager.ensure_upstream_initialize_instructions_cached(server)
-            return manager.completed_instruction_probe(server.server_id)
+            return manager.completed_instruction_probe(server.server_id, started)
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError

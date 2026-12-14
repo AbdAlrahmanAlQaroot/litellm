@@ -2350,8 +2350,7 @@ class MCPServerManager:
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
-        # A subscription can refresh its tool list without replacing the server.
-        # Keep the definition clock independent of listing invalidations.
+        # Subscription list refreshes do not replace the server definition.
         self.server_definition_version = 0
         self._definition_versions: dict[str, int] = {}  # mutable-ok: last replacement per server
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
@@ -2361,8 +2360,7 @@ class MCPServerManager:
         # empty result, or failure). Used to throttle re-probes for servers that do
         # not return instructions, and to apply a short cooldown after failures.
         self._upstream_initialize_instructions_probed_at: dict[str, float] = {}
-        # Replacing a server rules out replies from its previous definition.
-        # A routine refresh evicts text but preserves the order of completed reads.
+        # Only replacement resets the order of completed reads.
         self._instruction_probe_ids = count()
         self._instruction_watermarks: dict[str, int] = {}  # mutable-ok: per server definition
         # In-flight readers need the last accepted reply across a routine refresh.
@@ -2815,7 +2813,7 @@ class MCPServerManager:
         # Record the attempt up-front so that a failure / empty response does not
         # cause every subsequent initialize request to re-open the upstream session.
         self._upstream_initialize_instructions_probed_at[server.server_id] = time.monotonic()
-        probe_id: Final = self._begin_instruction_read(server.server_id)
+        probe_id: Final = self.begin_instruction_read(server.server_id)
 
         try:
             resolved_static_headers: Final = await self._resolve_static_headers_with_env_vars(
@@ -4956,7 +4954,7 @@ class MCPServerManager:
             oauth2_headers=oauth2_headers,
         )
         listed_generation: Final = self._listed_tools_generations.get(server.server_id, 0)
-        instruction_read: Final = self._begin_instruction_read(server.server_id)
+        instruction_read: Final = self.begin_instruction_read(server.server_id)
 
         try:
             # Tool *listing* must not be blocked by missing per-user env vars —
@@ -5243,14 +5241,15 @@ class MCPServerManager:
             self._tool_discovery_cache.keep(key, listing)
         return listing
 
-    def _begin_instruction_read(self, server_id: str) -> int:
+    def begin_instruction_read(self, server_id: str) -> int:
         sequence: Final = next(self._instruction_probe_ids)
         self._instruction_watermarks.setdefault(server_id, sequence)
         return sequence
 
-    def completed_instruction_probe(self, server_id: str) -> tuple[str, str | None] | None:
-        # A restored listing isn't a handshake. Preserve an explicit empty
-        # answer so a later listing cannot resurrect withdrawn instructions.
+    def completed_instruction_probe(self, server_id: str, since: int | None = None) -> tuple[str, str | None] | None:
+        # A later handshake can finish and be evicted before this request resumes.
+        if since is not None and self._instruction_watermarks.get(server_id, -1) > since:
+            return server_id, self._last_instruction_reply.get(server_id)
         if server_id in self._listed_instruction_fallbacks:
             return None
         text: Final = self._upstream_initialize_instructions_by_server_id.get(server_id)
@@ -7349,7 +7348,7 @@ class MCPServerManager:
             GuardrailRaisedException: If guardrails block the call
             HTTPException: If an HTTP error occurs
         """
-        instruction_read: Final = self._begin_instruction_read(mcp_server.server_id)
+        instruction_read: Final = self.begin_instruction_read(mcp_server.server_id)
         server_auth_header: Final = _server_auth_header_for(mcp_server, mcp_server_auth_headers, mcp_auth_header)
 
         subject_token: Final = self._tool_subject_token(mcp_server, oauth2_headers, raw_headers, user_api_key_auth)
@@ -8468,7 +8467,7 @@ class MCPServerManager:
         )
         health_check_error = None
 
-        instruction_read: Final = self._begin_instruction_read(server_id)
+        instruction_read: Final = self.begin_instruction_read(server_id)
         needs_caller: Final = isinstance(server, BuiltinLensServer) or server.requires_per_user_auth
         missing_credentials: Final = (
             server.auth_type is not None

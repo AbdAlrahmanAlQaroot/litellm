@@ -13383,6 +13383,49 @@ async def test_earlier_request_does_not_replace_new_instruction_probe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["Later guide", ""])
+async def test_initialize_keeps_later_health_reply_when_refresh_precedes_older_response(
+    monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server
+
+    upstream: Final = ProfileUpstream()
+    server: Final = plain_server()
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed(request: httpx2.Request) -> httpx2.Response:
+        response: Final = upstream(request)
+        if response.status_code != 200 or not response.content:
+            return response
+        payload: Final = response.json()
+        if "instructions" not in payload["result"]:
+            return response
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+            return response
+        payload["result"]["instructions"] = reply
+        return httpx2.Response(200, json=payload)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(delayed))
+    manager.config_mcp_servers = {"plain": server}
+    install_profile_manager(monkeypatch, manager)
+    source: Final = gateway._InstructionSource([server], manager.server_definition_version)
+    pending: Final = asyncio.create_task(source.resolve())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert (await manager.health_check_server("plain")).status == "healthy"
+        assert manager.upstream_instructions("plain", None) == (reply or None)
+        manager.clear_initialize_instructions()
+        manager._remember_instructions_if_missing(server, "Outdated listing")
+    finally:
+        release.set()
+    assert await pending == (reply or None)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["timeout", "url", "alias"])
 async def test_upstream_instructions_survive_only_a_timeout_edit(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     from litellm.proxy.mcp_server import server as gateway
