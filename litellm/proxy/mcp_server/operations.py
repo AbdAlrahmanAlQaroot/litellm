@@ -1243,6 +1243,8 @@ def _prepare_mcp_server_headers(
 
 def _merge_gateway_initialize_instructions(
     allowed_mcp_servers: Sequence[MCPServer],
+    *,
+    completed: Mapping[str, str] | None = None,
 ) -> str | None:
     """YAML/DB override, else upstream text (prefetch on init, or list_tools / health_check / call_tool cache)."""
     if not allowed_mcp_servers:
@@ -1256,7 +1258,9 @@ def _merge_gateway_initialize_instructions(
             continue
         if server.spec_path or server.uses_auth_profile:
             continue
-        cached = global_mcp_server_manager._upstream_initialize_instructions_by_server_id.get(server.server_id)
+        cached = global_mcp_server_manager.upstream_instructions(
+            server.server_id, completed.get(server.server_id) if completed else None
+        )
         if cached and cached.strip():
             texts.append((label, cached.strip()))
 
