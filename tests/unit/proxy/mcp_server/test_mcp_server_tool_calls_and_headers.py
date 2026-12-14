@@ -6804,6 +6804,10 @@ async def test_cached_tools_restore_fallback_without_suppressing_the_next_initia
     await manager.ensure_upstream_initialize_instructions_cached(server)
     assert upstream.initializes == 2
     assert served() == expected
+    if not expected:
+        manager.clear_initialize_instructions()
+        await _list_discovery_tools(manager, server=server)
+        assert served() is None
 
 
 @pytest.mark.asyncio
@@ -13155,7 +13159,9 @@ async def test_initialize_keeps_only_current_configured_guidance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["refresh", "replacement", "newer", "listed", "withdrawn", "empty", "failed"])
+@pytest.mark.parametrize(
+    "change", ["refresh", "replacement", "newer", "listed", "withdrawn", "empty", "failed", "revised", "retracted"]
+)
 async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
     monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -13170,6 +13176,7 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
     upstream: Final = ProfileUpstream()
     release: Final = asyncio.Event()
     fast_failed: Final = asyncio.Event()
+    next_read: Final = asyncio.Event()
 
     async def respond(request: httpx2.Request) -> httpx2.Response:
         if request.url.host == "slow.example.com":
@@ -13181,7 +13188,10 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
         response: Final = upstream(request)
         if response.status_code == 200 and response.content:
             payload: Final = response.json()
-            payload["result"]["instructions"] = "" if change == "empty" else "First guide"
+            if next_read.is_set():
+                payload["result"]["instructions"] = "Updated guide" if change == "revised" else ""
+            else:
+                payload["result"]["instructions"] = "" if change == "empty" else "First guide"
             return httpx2.Response(200, json=payload)
         return response
 
@@ -13205,8 +13215,11 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
             manager._upstream_initialize_instructions_by_server_id["plain"] = "Updated guide"
         if change in ("listed", "empty", "failed"):
             manager._remember_instructions_if_missing(fast, "Older listing")
-        if change == "withdrawn":
-            manager._cached_instruction_probe["plain"] = None
+        if change in ("revised", "retracted", "withdrawn"):
+            next_read.set()
+            await manager.ensure_upstream_initialize_instructions_cached(fast)
+            if change != "withdrawn":
+                manager.clear_initialize_instructions()
     finally:
         release.set()
     expected: Final = {
@@ -13215,6 +13228,8 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
         "newer": "Updated guide",
         "listed": "First guide",
         "withdrawn": None,
+        "revised": "Updated guide",
+        "retracted": None,
         "empty": None,
         "failed": "Older listing",
     }
@@ -13239,7 +13254,9 @@ async def test_cached_instructions_do_not_trigger_a_probe_outside_initialize(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["list", "health", "call"])
-@pytest.mark.parametrize("newer", ["initialize", "empty", "health", "refresh", "timeout"])
+@pytest.mark.parametrize(
+    "newer", ["initialize", "empty", "health", "refresh", "timeout", "empty_health", "empty_call", "empty_list"]
+)
 async def test_earlier_request_does_not_replace_new_instruction_probe(
     monkeypatch: pytest.MonkeyPatch, operation: str, newer: str
 ) -> None:
@@ -13264,7 +13281,7 @@ async def test_earlier_request_does_not_replace_new_instruction_probe(
             entered.set()
             await release.wait()
             return response
-        payload["result"]["instructions"] = "" if newer == "empty" else "new"
+        payload["result"]["instructions"] = "" if newer.startswith("empty") else "new"
         return httpx2.Response(200, json=payload)
 
     manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(delayed))
@@ -13284,8 +13301,12 @@ async def test_earlier_request_does_not_replace_new_instruction_probe(
     pending: Final = asyncio.create_task(start())
     try:
         await asyncio.wait_for(entered.wait(), 3)
-        if newer == "health":
+        if newer in ("health", "empty_health"):
             assert (await manager.health_check_server("plain")).status == "healthy"
+        elif newer == "empty_call":
+            assert (await manager.call_tool("plain", "add", {})).content
+        elif newer == "empty_list":
+            assert (await manager.get_tools_page(server, extra_headers={"X-Read": "second"})).tools
         elif newer == "refresh":
             manager.clear_initialize_instructions()
         elif newer == "timeout":
@@ -13298,6 +13319,9 @@ async def test_earlier_request_does_not_replace_new_instruction_probe(
         await pending
     expected: Final = {
         "empty": None,
+        "empty_health": None,
+        "empty_list": None,
+        "empty_call": None,
         "refresh": "instructions for anonymous",
         "timeout": "instructions for anonymous",
     }.get(newer, "new")
