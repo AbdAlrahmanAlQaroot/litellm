@@ -2257,6 +2257,50 @@ async def test_only_successful_handshakes_fetch_instructions(
 
 
 @pytest.mark.asyncio
+async def test_streaming_initialize_waits_for_instructions_before_sending_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    install_profile_manager(monkeypatch, profile_manager(plain_server(), upstream))
+    manager: Final = StreamableHTTPSessionManager(app=gateway.server, stateless=False, json_response=False)
+    monkeypatch.setattr(gateway, "session_manager_stateful", manager)
+    events: Final[list[str]] = []
+
+    async def observe(scope: Scope, receive: Receive, send: Send) -> None:
+        async def forward(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                events.extend(method for method, _ in upstream.requests)
+                events.append("headers")
+            await send(message)
+
+        await gateway.app(scope, receive, forward)
+
+    with _client_allowlist_patches({}, None):
+        async with (
+            manager.run(),
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=observe), base_url="http://localhost") as client,
+        ):
+            response: Final = await asyncio.wait_for(
+                client.post(
+                    "/mcp/",
+                    content=_INITIALIZE,
+                    headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+                ),
+                timeout=5,
+            )
+
+    assert response.status_code == 200
+    assert response.headers["mcp-session-id"]
+    assert "instructions for anonymous" in response.text
+    assert events == ["initialize", "notifications/initialized", "headers"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("padding", [0, 4096])
 async def test_tool_call_never_contacts_an_unrelated_server(monkeypatch: pytest.MonkeyPatch, padding: int) -> None:
     import httpx2
