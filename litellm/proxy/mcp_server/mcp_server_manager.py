@@ -2355,8 +2355,7 @@ class MCPServerManager:
         self.server_definition_version = 0
         self._definition_versions: dict[str, int] = {}  # mutable-ok: last replacement per server
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
-        # A cached tool list can outlive a catalog refresh. Its instructions are
-        # useful as a fallback, but the next handshake must still ask the server.
+        # A guide restored from a listing must not suppress the next handshake.
         self._listed_instruction_fallbacks: set[str] = set()  # mutable-ok: tracks restored list entries
         # Per-server monotonic timestamp of last upstream prefetch attempt (success,
         # empty result, or failure). Used to throttle re-probes for servers that do
@@ -5078,6 +5077,7 @@ class MCPServerManager:
                         page_cursor=_tool_page_cursor(params),
                     ),
                     instruction_read=instruction_read,
+                    listed_generation=listed_generation,
                     use_cache=use_tool_list_cache and extra_headers is headers_before_signing,
                 )
                 tools = page.tools
@@ -5166,20 +5166,23 @@ class MCPServerManager:
         key_for_credential: Callable[[str], _DiscoveryKey],
         *,
         instruction_read: int,
+        listed_generation: int,
         use_cache: bool,
     ) -> ListToolsResult:
         fetch_page: Final = self._tools_fetch(client, server, params)
 
         async def fetch() -> _UpstreamToolListing:
-            page: Final = await fetch_page()
-            self._remember_upstream_initialize_instructions(server, client, probe_id=instruction_read)
-            return _UpstreamToolListing.fetched_by(client, page)
+            return _UpstreamToolListing.fetched_by(client, await fetch_page())
 
         listing: Final = await self._cached_or_upstream_tools(
             server, client, params, key_for_credential, fetch, use_cache
         )
         minimum: Final = self._instruction_watermarks.get(server.server_id)
-        if minimum is not None and instruction_read >= minimum:
+        if minimum is not None and listed_generation != self.listed_tools_generation(server.server_id):
+            return listing.page_to_serve()
+        if getattr(client, "received_initialize_result", False):
+            self._remember_upstream_initialize_instructions(server, client, probe_id=instruction_read)
+        elif minimum is not None and instruction_read >= minimum:
             self._remember_instructions_if_missing(server, listing.upstream_instructions)
         return listing.page_to_serve()
 
@@ -5297,8 +5300,7 @@ class MCPServerManager:
         current: Final = self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id)
         if current is None:
             return False
-        # Configured text belongs to its label, even for a profile-specific
-        # copy. Changing only a timeout cannot change either part of the reply.
+        # A timeout edit leaves the configured guide and its label intact.
         if server.instructions and server.instructions.strip():
             return (
                 current.instructions == server.instructions
@@ -7600,7 +7602,7 @@ class MCPServerManager:
         # If proxy_logging_obj is not None, the tool call result is at index 1 (after the during hook task)
         result_index: Final = 1 if proxy_logging_obj else 0
         result: Final = mcp_responses[result_index]
-        if not getattr(result, "isError", False) or getattr(client, "_last_initialize_instructions", None):
+        if getattr(client, "received_initialize_result", False):
             self._remember_upstream_initialize_instructions(mcp_server, client, probe_id=instruction_read)
 
         return (

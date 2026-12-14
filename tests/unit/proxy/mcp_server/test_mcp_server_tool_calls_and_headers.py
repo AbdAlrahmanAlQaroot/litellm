@@ -6728,6 +6728,60 @@ async def test_inflight_requests_only_populate_instructions_for_the_same_server(
 
 
 @pytest.mark.asyncio
+async def test_reused_session_preserves_initialize_instructions(
+    _mcp_request_ctx: Callable[..., ServerRequestContext],
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server, profile_manager
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(server, upstream)
+    manager.tool_name_to_mcp_server_name_mapping = {"add": "plain", "plain-add": "plain"}
+    session: Final = "guide-reuse"
+    manager.track_gateway_session(session)
+    token: Final = active_mcp_request_ctx_var.set(_mcp_request_ctx(method="tools/call"))
+    try:
+        for _ in range(2):
+            assert (await manager.call_tool("plain", "add", {}, raw_headers={"mcp-session-id": session})).content
+            assert manager.upstream_instructions("plain", None) == "instructions for anonymous"
+        assert len(upstream.authorizations("initialize")) == 1
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+        await manager.close_all_upstream_sessions()
+
+
+@pytest.mark.asyncio
+async def test_invalidated_listing_cannot_restore_instructions() -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("method") == "tools/list":
+            entered.set()
+            await release.wait()
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager.config_mcp_servers = {"plain": server}
+    pending: Final = asyncio.create_task(manager.get_tools_page(server))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        manager.invalidate_discovery_lists(server.server_id)
+        manager._drop_listed_tools(server.server_id)
+    finally:
+        release.set()
+    assert (await pending).tools
+    assert manager.upstream_instructions(server.server_id, None) is None
+    await manager.ensure_upstream_initialize_instructions_cached(server)
+    assert manager.upstream_instructions(server.server_id, None) == "instructions for anonymous"
+    assert len(upstream.authorizations("initialize")) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("writer", ["cached_listing", "new_listing"])
 async def test_pending_initialize_distinguishes_restored_and_new_instructions(
     monkeypatch: pytest.MonkeyPatch, writer: str
