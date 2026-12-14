@@ -3415,7 +3415,10 @@ if MCP_AVAILABLE:
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
     ) -> Send:
+        pending_start: Message | None = None  # rebind-ok: the SDK sends headers before it resolves instructions
+
         async def wrapped_send(message: Message) -> None:
+            nonlocal pending_start
             if message.get("type") == "http.response.start":
                 response_headers: Final = _raw_header_pairs(message)
                 for key, value in response_headers:
@@ -3431,7 +3434,14 @@ if MCP_AVAILABLE:
                         operations.global_mcp_server_manager.track_gateway_session(session_id)
                         if client_info is not None:
                             _stateful_session_client_info[session_id] = client_info
+                        if message.get("status") == 200:
+                            pending_start = message
+                            return
                         break
+            if pending_start is not None:
+                start: Final = pending_start
+                pending_start = None  # rebind-ok: flush headers only once per stream
+                await send(start)
             await send(message)
 
         return wrapped_send
