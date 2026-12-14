@@ -2289,6 +2289,33 @@ async def test_initialize_uses_server_loaded_during_selection(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("profile", [False, True])
+@pytest.mark.parametrize("change", ["timeout", "instructions", "alias", "removed"])
+async def test_initialize_keeps_only_current_configured_guidance(
+    monkeypatch: pytest.MonkeyPatch, profile: bool, change: str
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    original: Final = plain_server().model_copy(update={"instructions": "Add numbers", "timeout": 5.0})
+    selected: Final = original.model_copy(update={"auth_profile_id": "ops"}) if profile else original
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(original, upstream)
+    install_profile_manager(monkeypatch, manager)
+    source: Final = gateway._InstructionSource([selected], manager.server_definition_version)
+
+    manager.invalidate_server_definition_caches(original.server_id)
+    if change == "removed":
+        manager.config_mcp_servers.pop(original.server_id)
+    else:
+        updates: Final = {"timeout": 7.0, "instructions": "New guide", "alias": "renamed"}
+        manager.config_mcp_servers[original.server_id] = original.model_copy(update={change: updates[change]})
+
+    assert await source.resolve() == ("Add numbers" if change == "timeout" else None)
+    assert upstream.requests == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("changed", ["plain", "other", "refresh"])
 async def test_streaming_initialize_does_not_mix_server_definitions(
     monkeypatch: pytest.MonkeyPatch, changed: str
