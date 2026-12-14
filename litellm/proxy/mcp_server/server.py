@@ -741,7 +741,7 @@ if MCP_AVAILABLE:
                 verbose_logger.warning("Failed to log MCP SDK rejection")
             raise
 
-    async def _with_initialize_instructions(
+    async def _add_instructions(
         ctx: ServerRequestContext[object, StarletteRequest], call_next: CallNext
     ) -> HandlerResult:
         result: Final = await call_next(ctx)
@@ -755,9 +755,7 @@ if MCP_AVAILABLE:
         instructions: Final = await source.resolve()
         return result.model_copy(update={"instructions": instructions}) if instructions else result
 
-    server.middleware.extend(
-        (finish_scope_response, _with_initialize_instructions, GatewayVersionPolicy(), _log_sdk_rejection)
-    )
+    server.middleware.extend((finish_scope_response, _add_instructions, GatewayVersionPolicy(), _log_sdk_rejection))
     server.create_initialization_options = types.MethodType(_gateway_create_initialization_options, server)
     sse: Final[SseServerTransport] = SseServerTransport("/sse/messages")
 
@@ -1328,8 +1326,9 @@ if MCP_AVAILABLE:
             if not self._current(server):
                 return None
             manager: Final = operations.global_mcp_server_manager
+            started: Final = manager.begin_instruction_read(server.server_id)
             reply: Final = await manager.ensure_upstream_initialize_instructions_cached(server)
-            return reply or manager.completed_instruction_probe(server.server_id)
+            return reply or manager.completed_instruction_probe(server.server_id, started)
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
@@ -3491,15 +3490,12 @@ if MCP_AVAILABLE:
                     return
                 await send(pending_start[0])
                 pending_start = None  # rebind-ok: the client now owns the session ID
-                await send(message)
-                return
             await send(message)
 
         try:
             yield wrapped_receive, wrapped_send
         finally:
             if pending_start is not None:
-                # A cancelled opening request has no client to close the session.
                 await _discard_unpublished_session(pending_start[1])
         if pending_start is not None:
             if disconnected.is_set():

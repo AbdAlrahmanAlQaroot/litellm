@@ -3203,7 +3203,8 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "outcome", ["complete", "cancelled", "stopped", "disconnected", "bridge", "failed_body", "cancelled_body"]
+    "outcome",
+    ["complete", "cancelled", "stopped", "disconnected", "bridge", "bridge_cancel", "failed_body", "cancelled_body"],
 )
 async def test_initialize_request_tracks_active_session_after_response_header(outcome: str) -> None:
     try:
@@ -3252,7 +3253,7 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
         assert session_id in mcp_server._stateful_session_auth_contexts
         await se({"type": "http.response.body", "body": b": ping\r\n\r\n", "more_body": True})
         send.assert_not_awaited()
-        if outcome == "cancelled":
+        if outcome in ("cancelled", "bridge_cancel"):
             raise asyncio.CancelledError
         if outcome in ("disconnected", "bridge"):
             assert (await r())["type"] == "http.request"
@@ -3298,7 +3299,12 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
             ),
             patch.object(session_manager_stateful, "_server_instances", instances),
         ):
-            if outcome == "cancelled":
+            if outcome == "bridge_cancel":
+                from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(_stream_mcp_asgi_response(handle_streamable_http_mcp, scope, receive), 2)
+            elif outcome == "cancelled":
                 with pytest.raises(asyncio.CancelledError):
                     await handle_streamable_http_mcp(scope, receive, send)
             elif outcome in ("failed_body", "cancelled_body"):
@@ -3331,7 +3337,7 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
             assert session_id not in mcp_server._stateful_session_auth_contexts
             assert session_id not in instances
             transport.terminate.assert_awaited_once()
-            if outcome in {"cancelled", "disconnected", "bridge"}:
+            if outcome in {"cancelled", "disconnected", "bridge", "bridge_cancel"}:
                 send.assert_not_awaited()
             else:
                 assert send.await_args_list[0].args[0]["status"] == 500
@@ -7058,6 +7064,60 @@ async def test_inflight_requests_only_populate_instructions_for_the_same_server(
 
 
 @pytest.mark.asyncio
+async def test_reused_session_preserves_initialize_instructions(
+    _mcp_request_ctx: Callable[..., ServerRequestContext],
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server, profile_manager
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(server, upstream)
+    manager.tool_name_to_mcp_server_name_mapping = {"add": "plain", "plain-add": "plain"}
+    session: Final = "guide-reuse"
+    manager.track_gateway_session(session)
+    token: Final = active_mcp_request_ctx_var.set(_mcp_request_ctx(method="tools/call"))
+    try:
+        for _ in range(2):
+            assert (await manager.call_tool("plain", "add", {}, raw_headers={"mcp-session-id": session})).content
+            assert manager.upstream_instructions("plain", None) == "instructions for anonymous"
+        assert len(upstream.authorizations("initialize")) == 1
+    finally:
+        active_mcp_request_ctx_var.reset(token)
+        await manager.close_all_upstream_sessions()
+
+
+@pytest.mark.asyncio
+async def test_invalidated_listing_cannot_restore_instructions() -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server
+
+    server: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method == "POST" and json.loads(request.content).get("method") == "tools/list":
+            entered.set()
+            await release.wait()
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+    manager.config_mcp_servers = {"plain": server}
+    pending: Final = asyncio.create_task(manager.get_tools_page(server))
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        manager.invalidate_discovery_lists(server.server_id)
+        manager._drop_listed_tools(server.server_id)
+    finally:
+        release.set()
+    assert (await pending).tools
+    assert manager.upstream_instructions(server.server_id, None) is None
+    await manager.ensure_upstream_initialize_instructions_cached(server)
+    assert manager.upstream_instructions(server.server_id, None) == "instructions for anonymous"
+    assert len(upstream.authorizations("initialize")) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("writer", ["cached_listing", "new_listing"])
 async def test_pending_initialize_distinguishes_restored_and_new_instructions(
     monkeypatch: pytest.MonkeyPatch, writer: str
@@ -7141,7 +7201,7 @@ async def test_cached_tools_restore_fallback_without_suppressing_the_next_initia
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cancel"])
+@pytest.mark.parametrize("outcome", ["timeout", "failure", "empty", "cancel", "cleanup"])
 async def test_instruction_probe_cooldown_after_completion(monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     server: Final = _discovery_server()
     module: Final = "litellm.proxy.mcp_server.mcp_server_manager"
@@ -7166,6 +7226,8 @@ async def test_instruction_probe_cooldown_after_completion(monkeypatch: pytest.M
                 raise httpx2.ReadTimeout("timeout", request=request)
             if outcome == "failure":
                 return httpx2.Response(503)
+            if outcome == "cleanup":
+                raise asyncio.CancelledError("upstream cleanup expired")
             if outcome == "cancel":
                 await asyncio.Event().wait()
             return await _declaring_instructions(upstream, lambda _: "")(request)
@@ -7180,13 +7242,18 @@ async def test_instruction_probe_cooldown_after_completion(monkeypatch: pytest.M
     await asyncio.gather(first, return_exceptions=True)
     # A disconnect keeps the original retry boundary. A completed probe,
     # including a timeout, gets a full cooldown after the reply.
-    retry_at: Final = {"timeout": 120.0, "failure": 111.0, "empty": 111.0, "cancel": 110.0}[outcome]
+    retry_at: Final = {"timeout": 120.0, "failure": 111.0, "empty": 111.0, "cancel": 110.0, "cleanup": 111.0}[outcome]
+    manager.refresh_instruction_text()
     set_time(retry_at - 0.01)
     await probe(server)
     assert not manager._upstream_initialize_instructions_by_server_id
     set_time(retry_at)
     await probe(server)
     assert manager._upstream_initialize_instructions_by_server_id[server.server_id] == "ready"
+    manager.refresh_instruction_text()
+    assert manager.upstream_instructions(server.server_id, None) is None
+    await probe(server)
+    assert manager.upstream_instructions(server.server_id, None) == "ready"
 
 
 @pytest.mark.asyncio
@@ -13670,6 +13737,7 @@ async def test_concurrent_initializations_share_one_instruction_probe(
     monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: 100.0))
     first: Final = asyncio.create_task(source.resolve())
     await asyncio.wait_for(entered.wait(), 2)
+    manager.refresh_instruction_text()
     # Even when the timeout callback is pending, there must be just one owner.
     monkeypatch.setattr(f"{module}.time", SimpleNamespace(monotonic=lambda: 200.0))
     others: Final = [asyncio.create_task(source.resolve()) for _ in range(23)]
@@ -13698,6 +13766,49 @@ async def test_concurrent_initializations_share_one_instruction_probe(
             assert isinstance(result, asyncio.CancelledError)
         else:
             assert result == "instructions for anonymous"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["Later guide", ""])
+async def test_initialize_keeps_later_health_reply_when_refresh_precedes_older_response(
+    monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server
+
+    upstream: Final = ProfileUpstream()
+    server: Final = plain_server()
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed(request: httpx2.Request) -> httpx2.Response:
+        response: Final = upstream(request)
+        if response.status_code != 200 or not response.content:
+            return response
+        payload: Final = response.json()
+        if "instructions" not in payload["result"]:
+            return response
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+            return response
+        payload["result"]["instructions"] = reply
+        return httpx2.Response(200, json=payload)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(delayed))
+    manager.config_mcp_servers = {"plain": server}
+    install_profile_manager(monkeypatch, manager)
+    source: Final = gateway._InstructionSource([server], manager.server_definition_version)
+    pending: Final = asyncio.create_task(source.resolve())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        assert (await manager.health_check_server("plain")).status == "healthy"
+        assert manager.upstream_instructions("plain", None) == (reply or None)
+        manager.clear_initialize_instructions()
+        manager._remember_instructions_if_missing(server, "Outdated listing")
+    finally:
+        release.set()
+    assert await pending == (reply or None)
 
 
 @pytest.mark.asyncio
