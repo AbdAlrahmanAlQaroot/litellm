@@ -2349,10 +2349,11 @@ class MCPServerManager:
         }
         """
         self._listed_tools_by_server_id: dict[str, _ListedToolsByCaller] = {}  # mutable-ok: refreshed per tools/list
-        # A shared clock lets a request remember its start in constant space.
-        # Only a changed server receives the new generation.
-        self.server_definition_version = 0
         self._listed_tools_generations: dict[str, int] = {}  # mutable-ok: bumped per server save
+        # A subscription can refresh its tool list without replacing the server.
+        # Keep the definition clock independent of listing invalidations.
+        self.server_definition_version = 0
+        self._definition_versions: dict[str, int] = {}  # mutable-ok: last replacement per server
         self._upstream_initialize_instructions_by_server_id: dict[str, str] = {}
         # A cached tool list can outlive a catalog refresh. Its instructions are
         # useful as a fallback, but the next handshake must still ask the server.
@@ -5254,6 +5255,8 @@ class MCPServerManager:
             invalidate_oauth_metadata_cache,
         )
 
+        self.server_definition_version += 1
+        self._definition_versions[server_id] = self.server_definition_version
         self._first_instruction_probe.pop(server_id, None)
         self.invalidate_discovery_lists(server_id)
         self._drop_listed_tools(server_id)
@@ -5261,8 +5264,15 @@ class MCPServerManager:
 
     def _drop_listed_tools(self, server_id: str) -> None:
         self._listed_tools_by_server_id.pop(server_id, None)
-        self.server_definition_version += 1
-        self._listed_tools_generations[server_id] = self.server_definition_version
+        self._listed_tools_generations[server_id] = self._listed_tools_generations.get(server_id, 0) + 1
+
+    def is_current_instruction_source(self, server: MCPServer, version: int) -> bool:
+        if server.uses_auth_profile or self._definition_versions.get(server.server_id, 0) <= version:
+            return True
+        # Selection itself can reload the catalog and return a copy of the
+        # new definition. Only that definition may read its shared cache.
+        current: Final = self.registry.get(server.server_id) or self.config_mcp_servers.get(server.server_id)
+        return current is not None and self.resolve_oauth2_flow_for_request(current) == server
 
     def _listed_tools_identity(self, server: MCPServer, caller: ListedToolsCaller | None) -> str | None:
         """Key the listed-tool cache by every request input that can change the served catalog.

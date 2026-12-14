@@ -1321,11 +1321,11 @@ if MCP_AVAILABLE:
         servers: Sequence[MCPServer]
         version: int
 
-        def _unchanged(self, server: MCPServer) -> bool:
-            return operations.global_mcp_server_manager.listed_tools_generation(server.server_id) <= self.version
+        def _current(self, server: MCPServer) -> bool:
+            return operations.global_mcp_server_manager.is_current_instruction_source(server, self.version)
 
         async def _probe(self, server: MCPServer) -> None:
-            if self._unchanged(server):
+            if self._current(server):
                 await operations.global_mcp_server_manager.ensure_upstream_initialize_instructions_cached(server)
 
         async def resolve(self) -> str | None:
@@ -1339,7 +1339,7 @@ if MCP_AVAILABLE:
             # A replacement during upload or probing can reuse the ID. Never
             # attach its cached instructions to the previous server's alias.
             return operations._merge_gateway_initialize_instructions(
-                allowed_mcp_servers=[s for s in self.servers if self._unchanged(s)]
+                allowed_mcp_servers=[s for s in self.servers if self._current(s)]
             )
 
     @contextlib.asynccontextmanager
