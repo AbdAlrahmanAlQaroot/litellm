@@ -3190,7 +3190,7 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["complete", "cancelled", "stopped"])
+@pytest.mark.parametrize("outcome", ["complete", "cancelled", "stopped", "disconnected"])
 async def test_initialize_request_tracks_active_session_after_response_header(outcome):
     try:
         from litellm.proxy.mcp_server import server as mcp_server
@@ -3240,6 +3240,11 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
         send.assert_not_awaited()
         if outcome == "cancelled":
             raise asyncio.CancelledError
+        if outcome == "disconnected":
+            assert (await r())["type"] == "http.request"
+            receive.return_value = {"type": "http.disconnect"}
+            assert (await r())["type"] == "http.disconnect"
+            return
         if outcome == "complete":
             await se({"type": "http.response.body", "body": b"{}"})
         else:
@@ -3294,7 +3299,7 @@ async def test_initialize_request_tracks_active_session_after_response_header(ou
             assert session_id not in mcp_server._stateful_session_auth_contexts
             assert session_id not in instances
             transport.terminate.assert_awaited_once()
-            if outcome == "cancelled":
+            if outcome in {"cancelled", "disconnected"}:
                 send.assert_not_awaited()
             else:
                 assert send.await_args_list[0].args[0]["status"] == 500
