@@ -3,7 +3,7 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Callable, Final, Literal
@@ -2190,6 +2190,26 @@ def _client_allowlist_patches(
     return stack
 
 
+@contextlib.asynccontextmanager
+async def _initialization_client(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx.AsyncClient]:
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    from litellm.proxy.mcp_server import server as gateway
+
+    async with contextlib.AsyncExitStack() as stack:
+        stack.enter_context(_client_allowlist_patches({}, None))
+        for mode in ("stateless", "stateful"):
+            manager: Final = StreamableHTTPSessionManager(
+                app=gateway.server, stateless=mode == "stateless", json_response=True
+            )
+            monkeypatch.setattr(gateway, f"session_manager_{mode}", manager)
+            await stack.enter_async_context(manager.run())
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=gateway.app), base_url="http://localhost"
+        ) as client:
+            yield client
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("body", "status", "probes"),
@@ -2226,34 +2246,56 @@ def _client_allowlist_patches(
 async def test_only_successful_handshakes_fetch_instructions(
     monkeypatch: pytest.MonkeyPatch, body: bytes, status: int, probes: int
 ) -> None:
-    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-
-    from litellm.proxy.mcp_server import server as gateway
     from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
 
     upstream: Final = ProfileUpstream()
     install_profile_manager(monkeypatch, profile_manager(plain_server(), upstream))
-    async with contextlib.AsyncExitStack() as stack:
-        stack.enter_context(_client_allowlist_patches({}, None))
-        for mode in ("stateless", "stateful"):
-            manager: Final = StreamableHTTPSessionManager(
-                app=gateway.server, stateless=mode == "stateless", json_response=True
-            )
-            monkeypatch.setattr(gateway, f"session_manager_{mode}", manager)
-            await stack.enter_async_context(manager.run())
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=gateway.app), base_url="http://localhost"
-        ) as client:
-            response: Final = await client.post(
-                "/mcp/",
-                content=body,
-                headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
-            )
-
+    async with _initialization_client(monkeypatch) as client:
+        response: Final = await client.post(
+            "/mcp/",
+            content=body,
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
     assert response.status_code == status, response.text
     assert upstream.requests == [("initialize", None), ("notifications/initialized", None)] * probes
     if probes:
         assert response.json()["result"]["instructions"] == "instructions for anonymous"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["plain", "other"])
+async def test_streaming_initialize_does_not_mix_server_definitions(
+    monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    upstream: Final = ProfileUpstream()
+    original: Final = plain_server()
+    manager: Final = profile_manager(original, upstream)
+    install_profile_manager(monkeypatch, manager)
+
+    async def upload() -> AsyncIterator[bytes]:
+        yield _INITIALIZE[:-1] + b" " * 4352
+        manager.invalidate_server_definition_caches(changed)
+        manager.config_mcp_servers[changed] = original.model_copy(
+            update={"server_id": changed, "alias": "replacement", "url": "https://replacement.example.com/mcp"}
+        )
+        yield b"}"
+
+    async with _initialization_client(monkeypatch) as client:
+        response: Final = await client.post(
+            "/mcp/plain",
+            content=upload(),
+            headers={"content-type": "application/json", "accept": "application/json, text/event-stream"},
+        )
+    assert response.status_code == 200, response.text
+    result: Final = response.json()["result"]
+    assert result["serverInfo"]["name"] == "plain"
+    if changed == "plain":
+        assert result.get("instructions") is None
+        assert upstream.requests == []
+    else:
+        assert result["instructions"] == "instructions for anonymous"
 
 
 @pytest.mark.asyncio
