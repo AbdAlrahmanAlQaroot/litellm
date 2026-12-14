@@ -2925,8 +2925,6 @@ class MCPServerManager:
         """
         verbose_logger.debug("Loading MCP Servers from config-----")
         self.clear_initialize_instructions()
-        self._instruction_watermarks.clear()
-        self._last_instruction_reply.clear()
 
         # Track which aliases have been used to ensure only first occurrence is used
         used_aliases: Final = set[str]()
@@ -3242,7 +3240,7 @@ class MCPServerManager:
             _warn_legacy_delegate_auth_if_applicable(new_server, source="config")
             warn_if_claims_unenforced(new_server)
             _warn_config_id_jag_server_outruns_sso(new_server)
-            self.invalidate_server_definition_caches(server_id)
+            self.invalidate_server_definition_caches(server_id, new_server)
             self.config_mcp_servers[server_id] = new_server
             self._set_oauth_discovery_deferred(
                 server_id,

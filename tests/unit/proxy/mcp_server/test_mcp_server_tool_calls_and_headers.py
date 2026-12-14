@@ -13390,6 +13390,43 @@ async def test_earlier_request_does_not_replace_new_instruction_probe(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replace", [False, True], ids=["timeout", "replacement"])
+async def test_config_reload_during_instruction_probe(monkeypatch: pytest.MonkeyPatch, replace: bool) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager
+
+    upstream: Final = ProfileUpstream()
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+
+    async def delayed(request: httpx2.Request) -> httpx2.Response:
+        entered.set()
+        await release.wait()
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(delayed))
+    install_profile_manager(monkeypatch, manager)
+
+    async def load(url: str, timeout: float) -> None:
+        await manager.load_servers_from_config(
+            {"plain": {"server_id": "plain", "url": url, "transport": MCPTransport.http, "timeout": timeout}}
+        )
+
+    url: Final = "https://plain.example.com/mcp"
+    await load(url, 5.0)
+    source: Final = gateway._InstructionSource([manager.config_mcp_servers["plain"]], manager.server_definition_version)
+    pending: Final = asyncio.create_task(source.resolve())
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await load("https://other.example.com/mcp" if replace else url, 12.0)
+    finally:
+        release.set()
+    expected: Final = None if replace else "instructions for anonymous"
+    assert await pending == expected
+    assert manager.upstream_instructions("plain", None) == expected
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("guide", ["revised", "", "first"])
 async def test_timeout_edit_while_initialize_waits_preserves_latest_instructions(
     monkeypatch: pytest.MonkeyPatch, guide: str
