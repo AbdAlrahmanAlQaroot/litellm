@@ -3164,9 +3164,9 @@ async def test_initialize_response_capture_accepts_str_headers_and_sets_auth_con
 
     token = mcp_server.auth_context_var.set(previous_auth_user)
     try:
-        async with mcp_server._wrap_send_with_stateful_session_auth_context(
-            send, auth_user, "owner-fingerprint"
-        ) as wrapped_send:
+        async with mcp_server._stateful_initialize_stream(
+            AsyncMock(), send, auth_user, "owner-fingerprint"
+        ) as (_, wrapped_send):
             await wrapped_send(
                 {
                     "type": "http.response.start",

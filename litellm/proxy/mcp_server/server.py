@@ -3022,14 +3022,15 @@ if MCP_AVAILABLE:
                         scope[_MCP_INSTRUCTION_SOURCE] = source
                     local_send: Final = scope_response or send
                     if use_stateful and is_initialize:
-                        async with _wrap_send_with_stateful_session_auth_context(
+                        async with _stateful_initialize_stream(
+                            receive,
                             local_send,
                             auth_user,
                             _owner_fingerprint_for(user_api_key_auth, oauth2_headers, _client_ip),
                             _track_initialized_stateful_session,
                             client_info=_extract_initialize_client_info(body),
-                        ) as initialize_send:
-                            await target_manager.handle_request(scope, receive, initialize_send)
+                        ) as (initialize_receive, initialize_send):
+                            await target_manager.handle_request(scope, initialize_receive, initialize_send)
                     else:
                         await target_manager.handle_request(scope, receive, local_send)
                     if use_stateful and session_id and scope.get("method") == "DELETE":
@@ -3419,14 +3420,22 @@ if MCP_AVAILABLE:
         )
 
     @contextlib.asynccontextmanager
-    async def _wrap_send_with_stateful_session_auth_context(
+    async def _stateful_initialize_stream(
+        receive: Receive,
         send: Send,
         auth_user: MCPAuthenticatedUser,
         owner_fingerprint: str,
         on_session_registered: Callable[[str], None] | None = None,
         client_info: Implementation | None = None,
-    ) -> AsyncGenerator[Send, None]:
+    ) -> AsyncGenerator[tuple[Receive, Send], None]:
+        disconnected: Final = asyncio.Event()
         pending_start: tuple[Message, str] | None = None  # rebind-ok: the SDK starts before it resolves instructions
+
+        async def wrapped_receive() -> Message:
+            message: Final = await receive()
+            if message["type"] == "http.disconnect":
+                disconnected.set()
+            return message
 
         async def wrapped_send(message: Message) -> None:
             nonlocal pending_start
@@ -3452,13 +3461,12 @@ if MCP_AVAILABLE:
             if pending_start is not None:
                 # A heartbeat can precede the first event on a slow upstream.
                 body: Final = message.get("body")
-                if (
+                heartbeat: Final = (
                     isinstance(body, bytes)
                     and body.startswith(b":")
                     and all(not line or line.startswith(b":") for line in body.splitlines())
-                ):
-                    return
-                if body == b"":
+                )
+                if body == b"" or heartbeat:
                     return
                 await send(pending_start[0])
                 await send(message)
@@ -3467,7 +3475,7 @@ if MCP_AVAILABLE:
             await send(message)
 
         try:
-            yield wrapped_send
+            yield wrapped_receive, wrapped_send
         finally:
             if pending_start is not None:
                 # A cancelled opening request has no client to close the session.
@@ -3476,7 +3484,7 @@ if MCP_AVAILABLE:
                 _remove_stateful_session_tracking(abandoned)
                 if transport is not None:
                     await asyncio.shield(transport.terminate())
-        if pending_start is not None:
+        if pending_start is not None and not disconnected.is_set():
             raise RuntimeError("MCP initialization ended without a response body")
 
     def get_auth_context() -> tuple[
