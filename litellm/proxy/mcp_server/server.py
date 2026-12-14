@@ -1302,17 +1302,19 @@ if MCP_AVAILABLE:
     class _InstructionSource:
         servers: Sequence[MCPServer]
         version: int
+        initializing: bool = True
 
         def _current(self, server: MCPServer) -> bool:
             return operations.global_mcp_server_manager.is_current_instruction_source(server, self.version)
 
-        async def _probe(self, server: MCPServer) -> tuple[str, str] | None:
+        async def _probe(self, server: MCPServer) -> tuple[str, str | None] | None:
             if not self._current(server):
                 return None
             manager: Final = operations.global_mcp_server_manager
+            if not self.initializing and manager.upstream_instructions(server.server_id, None):
+                return None
             await manager.ensure_upstream_initialize_instructions_cached(server)
-            text: Final = manager.upstream_instructions(server.server_id)
-            return (server.server_id, text) if text else None
+            return manager.completed_instruction_probe(server.server_id)
 
         async def resolve(self) -> str | None:
             # return_exceptions=True: a per-server probe failure (incl. CancelledError
@@ -1362,7 +1364,7 @@ if MCP_AVAILABLE:
             await operations._raise_if_initialize_grants_no_mcp_servers(
                 allowed, user_api_key_auth, mcp_servers, client_ip
             )
-        merged: Final = await _InstructionSource(allowed, version).resolve() if allowed else None
+        merged: Final = await _InstructionSource(allowed, version, is_initialize).resolve() if allowed else None
         scoped_server_name = None
         if scoped_server_endpoint and len(allowed) == 1:
             scoped_server: Final = allowed[0]

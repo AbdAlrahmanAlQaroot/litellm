@@ -12896,7 +12896,7 @@ async def test_initialize_keeps_only_current_configured_guidance(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["refresh", "replacement", "newer"])
+@pytest.mark.parametrize("change", ["refresh", "replacement", "newer", "listed", "withdrawn", "empty", "failed"])
 async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
     monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -12911,7 +12911,10 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
 
     async def probe(server: MCPServer) -> None:
         if server is fast:
-            manager._upstream_initialize_instructions_by_server_id["plain"] = "First guide"
+            if change == "empty":
+                manager._cached_instruction_probe["plain"] = None
+            elif change != "failed":
+                manager._upstream_initialize_instructions_by_server_id["plain"] = "First guide"
             done.set()
             return
         await done.wait()
@@ -12921,6 +12924,10 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
             manager.config_mcp_servers.pop("plain")
         if change == "newer":
             manager._upstream_initialize_instructions_by_server_id["plain"] = "Updated guide"
+        if change in ("listed", "empty", "failed"):
+            manager._remember_instructions_if_missing(fast, "Older listing")
+        if change == "withdrawn":
+            manager._cached_instruction_probe["plain"] = None
 
     async def allowed(**_kwargs: object) -> list[MCPServer]:
         return [fast, slow]
@@ -12928,7 +12935,96 @@ async def test_initialize_keeps_a_completed_guide_while_waiting_for_a_sibling(
     monkeypatch.setattr(manager, "ensure_upstream_initialize_instructions_cached", probe)
     monkeypatch.setattr(mcp_operations, "get_usable_mcp_servers", allowed)
     async with gateway._gateway_initialize_instructions_request_scope(None, None, None, is_initialize=True):
-        expected: Final = {"refresh": "First guide", "replacement": None, "newer": "Updated guide"}
+        expected: Final = {
+            "refresh": "First guide",
+            "replacement": None,
+            "newer": "Updated guide",
+            "listed": "First guide",
+            "withdrawn": None,
+            "empty": None,
+            "failed": "Older listing",
+        }
         assert gateway.mcp_gateway_initialize_instructions.get() == expected[change]
     if change == "refresh":
         assert not manager._upstream_initialize_instructions_by_server_id
+
+
+@pytest.mark.asyncio
+async def test_cached_instructions_do_not_trigger_a_probe_outside_initialize(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    server: Final = plain_server()
+    manager: Final = profile_manager(server, ProfileUpstream())
+    install_profile_manager(monkeypatch, manager)
+    manager._remember_instructions_if_missing(server, "Listed")
+    create: Final = AsyncMock()
+    monkeypatch.setattr(manager, "create_mcp_client", create)
+    monkeypatch.setattr(mcp_operations, "get_usable_mcp_servers", AsyncMock(return_value=[server]))
+    async with gateway._gateway_initialize_instructions_request_scope(None, None, None, is_initialize=False):
+        create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["list", "health", "call"])
+async def test_earlier_request_does_not_replace_new_instruction_probe(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    import httpx2
+
+    from litellm.proxy.mcp_server.mcp_server_manager import MCPServerManager
+    from tests._support.mcp_auth_profiles import ProfileUpstream, plain_server
+
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    upstream: Final = ProfileUpstream()
+    server: Final = plain_server()
+
+    async def delayed(request: httpx2.Request) -> httpx2.Response:
+        entered.set()
+        await release.wait()
+        return upstream(request)
+
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(delayed))
+    manager.config_mcp_servers = {"plain": server}
+    manager.tool_name_to_mcp_server_name_mapping = {"add": "plain", "plain-add": "plain"}
+    monkeypatch.setattr(mcp_operations, "global_mcp_server_manager", manager)
+
+    async def start() -> None:
+        async with manager.catalog.operation():
+            if operation == "list":
+                assert (await manager.get_tools_page(server)).tools
+            elif operation == "health":
+                assert (await manager.health_check_server("plain")).status == "healthy"
+            else:
+                assert (await manager.call_tool("plain", "add", {})).content
+
+    pending: Final = asyncio.create_task(start())
+    try:
+        await asyncio.wait_for(entered.wait(), 3)
+        fresh: Final = SimpleNamespace(run_with_session=AsyncMock(), _last_initialize_instructions="new")
+        with patch.object(manager, "create_mcp_client", AsyncMock(return_value=fresh)):
+            await manager.ensure_upstream_initialize_instructions_cached(server)
+    finally:
+        release.set()
+        await pending
+    assert mcp_operations._merge_gateway_initialize_instructions([server]) == "new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["timeout", "url", "alias"])
+async def test_upstream_instructions_survive_only_a_timeout_edit(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from litellm.proxy.mcp_server import server as gateway
+    from tests._support.mcp_auth_profiles import ProfileUpstream, install_profile_manager, plain_server, profile_manager
+
+    original: Final = plain_server()
+    upstream: Final = ProfileUpstream()
+    manager: Final = profile_manager(original, upstream)
+    install_profile_manager(monkeypatch, manager)
+    source: Final = gateway._InstructionSource([original], manager.server_definition_version)
+    updates: Final = {"timeout": 9.0, "url": "https://replacement.example.com/mcp", "alias": "renamed"}
+    manager.invalidate_server_definition_caches(original.server_id)
+    manager.config_mcp_servers[original.server_id] = original.model_copy(update={change: updates[change]})
+
+    assert await source.resolve() == ("instructions for anonymous" if change == "timeout" else None)
+    assert len(upstream.requests) == (2 if change == "timeout" else 0)
