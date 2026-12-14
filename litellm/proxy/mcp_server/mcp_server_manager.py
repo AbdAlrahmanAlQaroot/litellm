@@ -5069,10 +5069,10 @@ class MCPServerManager:
                         raw_headers=raw_headers,
                         page_cursor=_tool_page_cursor(params),
                     ),
+                    generation=listed_generation,
                     use_cache=use_tool_list_cache and extra_headers is headers_before_signing,
                 )
                 tools = page.tools
-                self._remember_upstream_initialize_instructions(server, client)
 
             guarded_tools: Final = await self._guard_tool_catalog(
                 server=server,
@@ -5157,6 +5157,7 @@ class MCPServerManager:
         params: PaginatedRequestParams | None,
         key_for_credential: Callable[[str], _DiscoveryKey],
         *,
+        generation: int,
         use_cache: bool,
     ) -> ListToolsResult:
         fetch_page: Final = self._tools_fetch(client, server, params)
@@ -5167,7 +5168,9 @@ class MCPServerManager:
         listing: Final = await self._cached_or_upstream_tools(
             server, client, params, key_for_credential, fetch, use_cache
         )
-        self._remember_instructions_if_missing(server, listing.upstream_instructions)
+        if generation == self.listed_tools_generation(server.server_id):
+            self._remember_instructions_if_missing(server, listing.upstream_instructions)
+            self._remember_upstream_initialize_instructions(server, client)
         return listing.page_to_serve()
 
     def _remember_instructions_if_missing(self, server: MCPServer, seen_by_this_caller: str | None) -> None:
@@ -7293,6 +7296,7 @@ class MCPServerManager:
             GuardrailRaisedException: If guardrails block the call
             HTTPException: If an HTTP error occurs
         """
+        generation: Final = self.listed_tools_generation(mcp_server.server_id)
         server_auth_header: Final = _server_auth_header_for(mcp_server, mcp_server_auth_headers, mcp_auth_header)
 
         subject_token: Final = self._tool_subject_token(mcp_server, oauth2_headers, raw_headers, user_api_key_auth)
@@ -7545,7 +7549,8 @@ class MCPServerManager:
         # If proxy_logging_obj is not None, the tool call result is at index 1 (after the during hook task)
         result_index: Final = 1 if proxy_logging_obj else 0
         result: Final = mcp_responses[result_index]
-        self._remember_upstream_initialize_instructions(mcp_server, client)
+        if generation == self.listed_tools_generation(mcp_server.server_id):
+            self._remember_upstream_initialize_instructions(mcp_server, client)
 
         return (
             bind_target(result, mcp_server)
@@ -8410,6 +8415,7 @@ class MCPServerManager:
         )
         health_check_error = None
 
+        generation: Final = self.listed_tools_generation(server_id)
         needs_caller: Final = isinstance(server, BuiltinLensServer) or server.requires_per_user_auth
         missing_credentials: Final = (
             server.auth_type is not None
@@ -8443,7 +8449,8 @@ class MCPServerManager:
                     client.run_with_session(_noop, quiet_on_error=True),
                     timeout=MCP_HEALTH_CHECK_TIMEOUT,
                 )
-                self._remember_upstream_initialize_instructions(server, client)
+                if generation == self.listed_tools_generation(server_id):
+                    self._remember_upstream_initialize_instructions(server, client)
                 status = "healthy"
             except asyncio.TimeoutError:
                 health_check_error = f"Health check timed out after {MCP_HEALTH_CHECK_TIMEOUT} seconds"
